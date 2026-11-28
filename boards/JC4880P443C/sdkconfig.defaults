@@ -1,0 +1,62 @@
+# Guition JC4880P443C_I_W — ESP32-P4 (engineering sample rev v1.x) + ST7701S 480x800 MIPI-DSI + GT911
+CONFIG_IDF_TARGET="esp32p4"
+
+# Engineering-sample silicon (rev < 3.0): MUST stay selected or the app won't boot on this chip.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+
+# Clock and memory
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
+# FreeRTOS
+CONFIG_FREERTOS_HZ=1000
+
+# Fatfs
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_WL_SECTOR_SIZE_512=y
+CONFIG_WL_SECTOR_MODE_PERF=y
+
+# Compiler options
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Watchdog — turn silent hangs into a panic + backtrace
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
+CONFIG_ESP_INT_WDT=y
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=300
+CONFIG_ESP_INT_WDT_CHECK_CPU1=y
+
+# Log
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL=0
+CONFIG_LOG_BOOTLOADER_LEVEL_NONE=y
+CONFIG_LOG_BOOTLOADER_LEVEL=0
+
+# Console + Flint debugger both on the native USB-Serial-JTAG (the FULL-SPEED USB-C port)
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Flash
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# PSRAM — 32 MB in-package, 200 MHz
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# Run code + rodata from PSRAM (XIP). REQUIRED: Java thread stacks live in PSRAM, and without XIP every
+# flash read (FAT storage) disables the cache -> assert in spi_flash_disable_interrupts_caches_and_other_cpu
+# (esp_task_stack_is_sane_cache_disabled). The S3 board gets the same effect from FETCH_INSTRUCTIONS+RODATA.
+# Also keeps the MIPI-DSI scan-out fed during flash writes (no white flash when games save).
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+# Route ALL malloc to PSRAM; keep a small internal reserve for DMA/ISR (same reasoning as the S3 board).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+
+# Touch uses the NEW i2c_master driver; flint.io links the LEGACY one — skip the boot-time abort.
+CONFIG_TOUCH_SUPPRESS_DEPRECATE_WARN=y
+CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y

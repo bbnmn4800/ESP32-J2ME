@@ -1,0 +1,6 @@
+# Name,   Type, SubType, Offset,  Size, Flags
+# ESP32-P4: the bootloader lives at 0x2000 (not 0x0), the table at 0x8000.
+nvs,      data, nvs,     0x9000,  0x6000,
+phy_init, data, phy,     0xf000,  0x1000,
+factory,  app,  factory, 0x10000, 0x200000,
+storage,  data, fat,     ,        0xDF0000,

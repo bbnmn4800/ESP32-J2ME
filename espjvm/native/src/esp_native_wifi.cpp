@@ -2,11 +2,16 @@
 #include <new>
 #include "flint.h"
 #include <string.h>
-#include "esp_wifi.h"
 #include "sdkconfig.h"
 #include "flint_java_string.h"
 #include "flint_system_api.h"
 #include "esp_native_wifi.h"
+#include "soc/soc_caps.h"
+
+/* Chips without a built-in radio (ESP32-P4) report isSupported()=false; everything else throws. */
+#if SOC_WIFI_SUPPORTED
+
+#include "esp_wifi.h"
 
 static const wifi_auth_mode_t authValueList[] = {
     WIFI_AUTH_OPEN,
@@ -233,3 +238,22 @@ jobjectArray NativeWiFi_GetScanResult(FNIEnv *env) {
 jvoid NativeWiFi_StopScan(FNIEnv *env) {
     esp_wifi_scan_stop();
 }
+
+#else /* !SOC_WIFI_SUPPORTED */
+
+static void NativeWiFi_Unsupported(FNIEnv *env) {
+    env->throwNew(env->findClass("java/lang/UnsupportedOperationException"), "WiFi not supported on this chip");
+}
+
+jbool NativeWiFi_IsSupported(FNIEnv *env) { return false; }
+jvoid NativeWiFi_Connect(FNIEnv *env, jstring ssid, jstring password, jint authMode) { NativeWiFi_Unsupported(env); }
+jbool NativeWiFi_IsConnected(FNIEnv *env) { return false; }
+jobject NativeWiFi_GetAPinfo(FNIEnv *env) { return NULL; }
+jvoid NativeWiFi_Disconnect(FNIEnv *env) { }
+jvoid NativeWiFi_SoftAP(FNIEnv *env, jstring ssid, jstring password, jint authMode, jint channel, jint maxConnection) { NativeWiFi_Unsupported(env); }
+jvoid NativeWiFi_SoftAPdisconnect(FNIEnv *env) { }
+jvoid NativeWiFi_StartScan(FNIEnv *env, jbool blocked) { NativeWiFi_Unsupported(env); }
+jobjectArray NativeWiFi_GetScanResult(FNIEnv *env) { return NULL; }
+jvoid NativeWiFi_StopScan(FNIEnv *env) { }
+
+#endif /* SOC_WIFI_SUPPORTED */

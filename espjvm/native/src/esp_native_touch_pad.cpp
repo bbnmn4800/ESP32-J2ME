@@ -7,7 +7,7 @@
 #include "esp_native_pin.h"
 #include "esp_native_touch_pad.h"
 
-#if SOC_TOUCH_SENSOR_SUPPORTED
+#if SOC_TOUCH_SENSOR_SUPPORTED && (SOC_TOUCH_SENSOR_VERSION <= 2)
 
 #include "driver/touch_pad.h"
 
@@ -137,4 +137,4 @@ jbool NativeTouchPad_IsTouched(FNIEnv *env, jobject obj) {
     return false;
 }
 
-#endif /* SOC_TOUCH_SENSOR_SUPPORTED */
+#endif /* SOC_TOUCH_SENSOR_SUPPORTED && SOC_TOUCH_SENSOR_VERSION <= 2 */

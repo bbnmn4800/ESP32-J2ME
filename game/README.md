@@ -19,6 +19,7 @@ The build reads the jar's `META-INF/MANIFEST.MF` (the entry MIDlet is `GloftDIRU
 its classes into `files/FlintApp.jar`, and extracts its non-class resources (PNG/MIDI/etc.)
 into `files/res/`, which become the on-device `/res` filesystem.
 
+> Other games can sit here too (git ignores `game/*.jar`); point the build at one with `GAME_JAR=`.
 > Other MIDP-2.0 / CLDC-1.0 builds may work too, but the launcher
 > (`apps/GameRun/src/Main.java`) instantiates `GloftDIRU` specifically; a different MIDlet
 > class name would need that line changed.

@@ -22,7 +22,7 @@
 #elif CONFIG_IDF_TARGET_ESP32H2
     #error "Not supported for ESP32H2"
 #elif CONFIG_IDF_TARGET_ESP32P4
-    #error "Not supported for ESP32P4"
+    #define FLINT_VARIANT_NAME      "ESP32P4 FlintJVM"
 #elif CONFIG_IDF_TARGET_ESP32S2
     #define FLINT_VARIANT_NAME      "ESP32S2 FlintJVM"
 #elif CONFIG_IDF_TARGET_ESP32S3
