@@ -4,6 +4,7 @@
 #include "flint.h"
 #include "flint_opcodes.h"
 #include "flint_execution.h"
+#include "flint_vmstats.h"
 #include "flint_system_api.h"
 #include "flint_default_conf.h"
 
@@ -362,6 +363,28 @@ FExec::FExec(Flint *flint, JThread *owner, uint32_t stackSize) : ListNode(), FNI
     this->ownerThread = owner;
     this->excp = NULL;
     this->currentWaiting = NULL;
+    this->icache = NULL;
+    memset(primArrayCls, 0, sizeof(primArrayCls));
+    memset(arrCache, 0, sizeof(arrCache));
+}
+
+/* Virtual/interface method resolution through the per-thread inline cache. Classes are never
+ * unloaded, so (class, name-and-type pointer) pairs stay valid for the life of the VM. */
+MethodInfo *FExec::icLookup(JClass *cls, const void *key, ConstNameAndType *nameAndType) {
+    if(icache == NULL) {
+        icache = (ICEntry *)flint->malloc(this, IC_SIZE * sizeof(ICEntry));
+        if(icache == NULL) return NULL;
+        memset(icache, 0, IC_SIZE * sizeof(ICEntry));
+    }
+    uint32_t h = ((uint32_t)cls >> 3) ^ ((uint32_t)key >> 2);
+    ICEntry *e = &icache[(h ^ (h >> 9)) & (IC_SIZE - 1)];
+    if(e->cls == cls && e->key == key) return e->method;
+    VS_INC(VS_INVOKE_VIRT_MISS, 1);
+    MethodInfo *m = flint->findMethod(this, cls, nameAndType);
+    if(m != NULL && m->loader->getStaticInitStatus() != UNINITIALIZED) {
+        e->cls = cls; e->key = key; e->method = m;
+    }
+    return m;
 }
 
 Flint *FExec::getFlint(void) const {
@@ -573,6 +596,7 @@ void FExec::unlockClass(ClassLoader *cls) {
 }
 
 bool FExec::lockObject(JObject *obj) {
+    VS_INC(VS_LOCKOBJ, 1);
     flint->lock();
     if(obj->monitorCount == 0 || obj->ownId == (int32_t)this) {
         obj->ownId = (int32_t)this;
@@ -686,6 +710,7 @@ static T callToNative(FNIEnv *env, T (*nmtptr)(FNIEnv *, ...), int32_t *args, ui
 }
 
 void FExec::invokeNativeMethod(MethodInfo *methodInfo, uint8_t argc) {
+    VS_INC(VS_NATIVE, 1);
     JNMPtr nmtptr = (JNMPtr)methodInfo->getCode();
     if(nmtptr == NULL) {
         FExec::throwNew(flint->findClass(this, "java/lang/LinkageError"), "%s.%s", methodInfo->loader->getName(), methodInfo->name);
@@ -813,13 +838,12 @@ void FExec::invokeVirtual(ConstMethod *constMethod) {
         objType = flint->getClassOfClass(this);
         if(objType == NULL) return;
     }
-    if(methodInfo == NULL || methodInfo->loader != objType->getClassLoader()) {
-        methodInfo = flint->findMethod(this, objType, constMethod->nameAndType);
-        if(methodInfo == NULL) return;
-        constMethod->methodInfo = methodInfo;
-        if(methodInfo->loader->getStaticInitStatus() == UNINITIALIZED)
-            return invokeStaticCtor(methodInfo->loader);
-    }
+    (void)methodInfo;
+    methodInfo = icLookup(objType, constMethod->nameAndType, constMethod->nameAndType);
+    if(methodInfo == NULL) return;
+    constMethod->methodInfo = methodInfo;
+    if(methodInfo->loader->getStaticInitStatus() == UNINITIALIZED)
+        return invokeStaticCtor(methodInfo->loader);
     if(methodInfo->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT)) {
         if(lockObject(obj) == false)
             return FlintAPI::Thread::yield();
@@ -842,19 +866,63 @@ void FExec::invokeInterface(ConstInterfaceMethod *interfaceMethod, uint8_t argc)
         objType = flint->getClassOfClass(this);
         if(objType == NULL) return;
     }
-    if(methodInfo == NULL || methodInfo->loader != objType->getClassLoader()) {
-        methodInfo = flint->findMethod(this, objType, interfaceMethod->nameAndType);
-        if(methodInfo == NULL) return;
-        interfaceMethod->methodInfo = methodInfo;
-        if(methodInfo->loader->getStaticInitStatus() == UNINITIALIZED)
-            return invokeStaticCtor(methodInfo->loader);
-    }
+    (void)methodInfo;
+    methodInfo = icLookup(objType, interfaceMethod->nameAndType, interfaceMethod->nameAndType);
+    if(methodInfo == NULL) return;
+    interfaceMethod->methodInfo = methodInfo;
+    if(methodInfo->loader->getStaticInitStatus() == UNINITIALIZED)
+        return invokeStaticCtor(methodInfo->loader);
     if(methodInfo->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT)) {
         if(lockObject(obj) == false)
             return FlintAPI::Thread::yield();
     }
     lr = pc + 5;
     invoke(methodInfo, argc);
+}
+
+/* ---- Fast call / return for the interpreter -------------------------------------------------
+ * Used for resolved, plain Java methods (not native, not synchronized, not <clinit>). Builds and
+ * pops exactly the frame layout of invoke()/stackSaveContext()/initNewContext() and
+ * stackRestoreContext(): [caller method][caller pc][return pc][caller startSp] then locals. */
+#define FAST_CALL_FLAGS (METHOD_NATIVE | METHOD_SYNCHRONIZED | METHOD_CLINIT)
+
+MethodInfo *FExec::icPeek(JClass *cls, const void *key) const {
+    if(icache == NULL) return NULL;
+    uint32_t h = ((uint32_t)cls >> 3) ^ ((uint32_t)key >> 2);
+    const ICEntry *e = &icache[(h ^ (h >> 9)) & (IC_SIZE - 1)];
+    return (e->cls == cls && e->key == key) ? e->method : NULL;
+}
+
+__attribute__((always_inline)) inline bool FExec::fastCall(MethodInfo *mi, uint32_t argc, uint32_t retPc) {
+    CodeAttribute *ca = (CodeAttribute *)mi->code;
+    int32_t base = sp - (int32_t)argc;                     /* slot just below the first argument */
+    uint32_t maxLocals = ca->maxLocals;
+    if((base + (int32_t)maxLocals + (int32_t)ca->maxStack + 4) >= (int32_t)stackLength) return false;
+    peakSp = sp + 4;
+    for(int32_t i = (int32_t)argc; i > 0; i--) stack[base + 4 + i] = stack[base + i];
+    stack[base + 1] = (int32_t)method;
+    stack[base + 2] = (int32_t)pc;
+    stack[base + 3] = (int32_t)retPc;
+    stack[base + 4] = startSp;
+    startSp = base + 4;
+    method = mi;
+    code = (const uint8_t *)&((ExceptionTable *)ca->data)[ca->exceptionLength];
+    pc = 0;
+    locals = &stack[startSp + 1];
+    for(uint32_t i = argc; i < maxLocals; i++) locals[i] = 0;
+    sp = startSp + (int32_t)maxLocals;
+    return true;
+}
+
+__attribute__((always_inline)) inline void FExec::fastReturn(void) {
+    sp = startSp;
+    startSp = stack[sp--];
+    lr = stack[sp--];
+    pc = stack[sp--];
+    method = (MethodInfo *)stack[sp--];
+    CodeAttribute *ca = (CodeAttribute *)method->code;
+    code = (const uint8_t *)&((ExceptionTable *)ca->data)[ca->exceptionLength];
+    locals = &stack[startSp + 1];
 }
 
 void FExec::invokeStaticCtor(ClassLoader *loader) {
@@ -889,15 +957,62 @@ void FExec::exec(bool initOpcodeLabels) {
 
     const uint8_t *code = this->code;
 
+    /* Register-cached interpreter state (see R_SAVE/R_LOAD): hot handlers work on these locals;
+     * the members pc/sp are only brought up to date before code that needs them. */
+    const uint8_t *ip = NULL;
+    int32_t *tp = NULL;
+    int32_t *lv = NULL;
+    const void *const *ops = NULL;
+#define R_SAVE() do { pc = (uint32_t)(ip - code); sp = (int32_t)(tp - stack); } while(0)
+#define R_LOAD() do { code = this->code; ip = code + pc; tp = stack + sp; lv = locals; ops = (const void *const *)opcodes; } while(0)
+#define R_NEXT() goto *ops[*ip]
+#define R_ADV(n) do { ip += (n); R_NEXT(); } while(0)
+#define R_BRANCH(cond) do { if(cond) { int32_t _off = (int16_t)((ip[1] << 8) | ip[2]); ip += _off; \
+        if(_off <= 0) ops = (const void *const *)opcodes; } else ip += 3; R_NEXT(); } while(0)
+#define R_RD64(p) ((int64_t)(((uint64_t)(uint32_t)(p)[1] << 32) | (uint32_t)(p)[0]))
+#define R_WR64(p, v) do { int64_t _v = (v); (p)[0] = (int32_t)(uint32_t)_v; (p)[1] = (int32_t)(uint32_t)((uint64_t)_v >> 32); } while(0)
+#define R_F32(x) ({ union { int32_t w; float f; } _u; _u.w = (x); _u.f; })
+#define R_I32(x) ({ union { int32_t w; float f; } _u; _u.f = (x); _u.w; })
+#define R_AIOOBE(index, length) do { R_SAVE(); FExec::throwNew(flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException"), \
+        "Index %d out of bounds for length %d", (int)(index), (int)(length)); goto exception_handler; } while(0)
+#define R_FAST_CALL(mi_, argc_, len_, slowLabel) do { \
+        CodeAttribute *_ca = (CodeAttribute *)(mi_)->code; \
+        int32_t *_base = tp - (int32_t)(argc_); \
+        uint32_t _ml = _ca->maxLocals; \
+        if(((int32_t)(_base - stack) + (int32_t)_ml + (int32_t)_ca->maxStack + 4) >= (int32_t)stackLength) goto slowLabel; \
+        uint32_t _pc = (uint32_t)(ip - code); \
+        peakSp = (int32_t)(tp - stack) + 4; \
+        for(int32_t _i = (int32_t)(argc_); _i > 0; _i--) _base[4 + _i] = _base[_i]; \
+        _base[1] = (int32_t)method; _base[2] = (int32_t)_pc; _base[3] = (int32_t)(_pc + (len_)); _base[4] = startSp; \
+        startSp = (int32_t)(_base + 4 - stack); \
+        method = (mi_); \
+        this->code = code = (const uint8_t *)&((ExceptionTable *)_ca->data)[_ca->exceptionLength]; \
+        lv = locals = _base + 5; \
+        for(uint32_t _i = (argc_); _i < _ml; _i++) lv[_i] = 0; \
+        tp = _base + 4 + _ml; \
+        ip = code; \
+        R_NEXT(); \
+    } while(0)
+#define R_FAST_RETURN() do { \
+        int32_t *_fp = stack + startSp; \
+        startSp = _fp[0]; lr = (uint32_t)_fp[-1]; \
+        method = (MethodInfo *)_fp[-3]; \
+        CodeAttribute *_ca = (CodeAttribute *)method->code; \
+        this->code = code = (const uint8_t *)&((ExceptionTable *)_ca->data)[_ca->exceptionLength]; \
+        lv = locals = &stack[startSp + 1]; \
+        tp = _fp - 4; \
+    } while(0)
+
     if(method->loader->getStaticInitStatus() == UNINITIALIZED) {
         invokeStaticCtor(method->loader);
         if(excp != NULL) goto exception_handler;
         code = this->code;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
 
-    goto *opcodes[code[pc]];
+    { R_LOAD(); R_NEXT(); }
     dbg_stop: {
+        R_SAVE();
         if(dbg && !dbg->checkStop(this)) {
             if(FExec::hasTerminateRequest()) {
                 // TODO - ERROR
@@ -905,110 +1020,94 @@ void FExec::exec(bool initOpcodeLabels) {
             }
             opcodes = (const void ** volatile)opcodeLabels;
         }
-        goto *opcodeLabels[code[pc]];
+        { R_LOAD(); goto *opcodeLabels[*ip]; }
     }
     op_nop:
-        pc++;
-        goto *opcodes[code[pc]];
+        R_ADV(1);
     op_iconst_m1:
-        stackPushInt32(-1);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = -1;
+        R_ADV(1);
     op_iconst_0:
     op_aconst_null:
-        stackPushInt32(0);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 0;
+        R_ADV(1);
     op_iconst_1:
-        stackPushInt32(1);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 1;
+        R_ADV(1);
     op_iconst_2:
-        stackPushInt32(2);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 2;
+        R_ADV(1);
     op_iconst_3:
-        stackPushInt32(3);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 3;
+        R_ADV(1);
     op_iconst_4:
-        stackPushInt32(4);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 4;
+        R_ADV(1);
     op_iconst_5:
-        stackPushInt32(5);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 5;
+        R_ADV(1);
     op_lconst_0:
-        stackPushInt64(0);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = 0; tp[2] = 0; tp += 2;
+        R_ADV(1);
     op_lconst_1:
-        stackPushInt64(1);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = 1; tp[2] = 0; tp += 2;
+        R_ADV(1);
     op_fconst_0:
-        stackPushFloat(0);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = 0;
+        R_ADV(1);
     op_fconst_1:
-        stackPushFloat(1);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = (int32_t)0x3F800000;
+        R_ADV(1);
     op_fconst_2:
-        stackPushFloat(2);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = (int32_t)0x40000000;
+        R_ADV(1);
     op_dconst_0:
-        stackPushDouble(0);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = 0; tp[2] = 0; tp += 2;
+        R_ADV(1);
     op_dconst_1:
-        stackPushDouble(1);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = 0; tp[2] = (int32_t)0x3FF00000; tp += 2;
+        R_ADV(1);
     op_bipush:
-        stackPushInt32((int8_t)code[pc + 1]);
-        pc += 2;
-        goto *opcodes[code[pc]];
+        *++tp = (int8_t)ip[1];
+        R_ADV(2);
     op_sipush:
-        stackPushInt32(ARRAY_TO_INT16(&code[pc + 1]));
-        pc += 3;
-        goto *opcodes[code[pc]];
+        *++tp = (int16_t)((ip[1] << 8) | ip[2]);
+        R_ADV(3);
     op_ldc: {
+        R_SAVE();
         uint8_t poolIndex = code[pc + 1];
         ClassLoader *loader = method->loader;
         switch(loader->getConstPoolTag(poolIndex)) {
             case CONST_INTEGER:
                 stackPushInt32(loader->getConstInteger(poolIndex));
                 pc += 2;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_FLOAT:
                 stackPushFloat(loader->getConstFloat(poolIndex));
                 pc += 2;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_STRING: {
                 JString *str = loader->getConstString(this, poolIndex);
                 if(str == NULL) goto exception_handler;
                 stackPushObject(str);
                 pc += 2;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case CONST_CLASS: {
                 JClass *cls = loader->getConstClass(this, poolIndex);
                 if(cls == NULL) goto exception_handler;
                 stackPushObject(cls);
                 pc += 2;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case CONST_METHOD_TYPE:
                 // TODO
                 pc += 2;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_METHOD_HANDLE:
                 // TODO
                 pc += 2;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             default: {
                 JClass *excpCls = flint->findClass(this, "java/lang/ClassFormatError");
                 FExec::throwNew(excpCls, "Constant pool tag value (%u) is invalid in class %s", loader->getConstPoolTag(poolIndex), loader->getName());
@@ -1017,39 +1116,40 @@ void FExec::exec(bool initOpcodeLabels) {
         }
     }
     op_ldc_w: {
+        R_SAVE();
         uint16_t poolIndex = ARRAY_TO_INT16(&code[pc + 1]);
         ClassLoader *loader = method->loader;
         switch(loader->getConstPoolTag(poolIndex)) {
             case CONST_INTEGER:
                 stackPushInt32(loader->getConstInteger(poolIndex));
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_FLOAT:
                 stackPushFloat(loader->getConstFloat(poolIndex));
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_STRING: {
                 JString *str = loader->getConstString(this, poolIndex);
                 if(str == NULL) goto exception_handler;
                 stackPushObject(str);
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case CONST_CLASS: {
                 JClass *cls = loader->getConstClass(this, poolIndex);
                 if(cls == NULL) goto exception_handler;
                 stackPushObject(cls);
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case CONST_METHOD_TYPE:
                 // TODO
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_METHOD_HANDLE:
                 // TODO
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             default: {
                 JClass *excpCls = flint->findClass(this, "java/lang/ClassFormatError");
                 FExec::throwNew(excpCls, "Constant pool tag value (%u) is invalid in class %s", loader->getConstPoolTag(poolIndex), loader->getName());
@@ -1058,17 +1158,18 @@ void FExec::exec(bool initOpcodeLabels) {
         }
     }
     op_ldc2_w: {
+        R_SAVE();
         uint16_t poolIndex = ARRAY_TO_INT16(&code[pc + 1]);
         ClassLoader *loader = method->loader;
         switch(loader->getConstPoolTag(poolIndex)) {
             case CONST_LONG:
                 stackPushInt64(loader->getConstLong(poolIndex));
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             case CONST_DOUBLE:
                 stackPushDouble(loader->getConstDouble(poolIndex));
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             default: {
                 JClass *excpCls = flint->findClass(this, "java/lang/ClassFormatError");
                 FExec::throwNew(excpCls, "Constant pool tag value (%u) is invalid in class %s", loader->getConstPoolTag(poolIndex), loader->getName());
@@ -1078,689 +1179,549 @@ void FExec::exec(bool initOpcodeLabels) {
     }
     op_iload:
     op_fload:
-        stackPushInt32(locals[code[pc + 1]]);
-        pc += 2;
-        goto *opcodes[code[pc]];
+        *++tp = lv[ip[1]];
+        R_ADV(2);
     op_iload_0:
     op_fload_0:
-        stackPushInt32(locals[0]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[0];
+        R_ADV(1);
     op_iload_1:
     op_fload_1:
-        stackPushInt32(locals[1]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[1];
+        R_ADV(1);
     op_iload_2:
     op_fload_2:
-        stackPushInt32(locals[2]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[2];
+        R_ADV(1);
     op_iload_3:
     op_fload_3:
-        stackPushInt32(locals[3]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[3];
+        R_ADV(1);
     op_lload:
-    op_dload:
-        stackPushInt64(*(int64_t *)&locals[code[pc + 1]]);
-        pc += 2;
-        goto *opcodes[code[pc]];
+    op_dload: {
+        uint32_t n = ip[1];
+        tp[1] = lv[n]; tp[2] = lv[n + 1]; tp += 2;
+        R_ADV(2);
+    }
     op_lload_0:
     op_dload_0:
-        stackPushInt64(*(int64_t *)&locals[0]);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = lv[0]; tp[2] = lv[1]; tp += 2;
+        R_ADV(1);
     op_lload_1:
     op_dload_1:
-        stackPushInt64(*(int64_t *)&locals[1]);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = lv[1]; tp[2] = lv[2]; tp += 2;
+        R_ADV(1);
     op_lload_2:
     op_dload_2:
-        stackPushInt64(*(int64_t *)&locals[2]);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = lv[2]; tp[2] = lv[3]; tp += 2;
+        R_ADV(1);
     op_lload_3:
     op_dload_3:
-        stackPushInt64(*(int64_t *)&locals[3]);
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[1] = lv[3]; tp[2] = lv[4]; tp += 2;
+        R_ADV(1);
     op_aload:
-        stackPushObject((JObject *)locals[code[pc + 1]]);
-        pc += 2;
-        goto *opcodes[code[pc]];
+        *++tp = lv[ip[1]];
+        R_ADV(2);
     op_aload_0:
-        stackPushObject((JObject *)locals[0]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[0];
+        R_ADV(1);
     op_aload_1:
-        stackPushObject((JObject *)locals[1]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[1];
+        R_ADV(1);
     op_aload_2:
-        stackPushObject((JObject *)locals[2]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[2];
+        R_ADV(1);
     op_aload_3:
-        stackPushObject((JObject *)locals[3]);
-        pc++;
-        goto *opcodes[code[pc]];
+        *++tp = lv[3];
+        R_ADV(1);
     op_iaload:
     op_faload: {
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto load_null_array_excp;
-        else if(index < 0 || index >= (obj->size / sizeof(int32_t))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int32_t)));
-            goto exception_handler;
-        }
-        stackPushInt32(((int32_t *)obj->data)[index]);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[0];
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) { R_SAVE(); goto load_null_array_excp; }
+        uint32_t length = obj->size >> 2;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        tp--;
+        tp[0] = ((int32_t *)obj->data)[index];
+        R_ADV(1);
     }
     op_laload:
     op_daload: {
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto load_null_array_excp;
-        else if(index < 0 || index >= (obj->size / sizeof(int64_t))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int64_t)));
-            goto exception_handler;
-        }
-        stackPushInt64(((int64_t *)obj->data)[index]);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[0];
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) { R_SAVE(); goto load_null_array_excp; }
+        uint32_t length = obj->size >> 3;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        tp--;
+        tp[0] = ((int32_t *)obj->data)[2 * index]; tp[1] = ((int32_t *)obj->data)[2 * index + 1]; tp++;
+        R_ADV(1);
     }
     op_aaload: {
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto load_null_array_excp;
-        else if(index < 0 || index >= (obj->size / sizeof(int32_t))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int32_t)));
-            goto exception_handler;
-        }
-        stackPushObject(((JObject **)obj->data)[index]);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[0];
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) { R_SAVE(); goto load_null_array_excp; }
+        uint32_t length = obj->size >> 2;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        tp--;
+        tp[0] = ((int32_t *)obj->data)[index];
+        { JObject *o = (JObject *)tp[0];
+          if(o != NULL && (o->prot & 0x02)) { R_SAVE(); flint->clearProtLv2(o); } }
+        R_ADV(1);
     }
     op_baload: {
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto load_null_array_excp;
-        else if(index < 0 || index >= (obj->size / sizeof(int8_t))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int8_t)));
-            goto exception_handler;
-        }
-        stackPushInt32(((int8_t *)obj->data)[index]);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[0];
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) { R_SAVE(); goto load_null_array_excp; }
+        uint32_t length = obj->size >> 0;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        tp--;
+        tp[0] = ((int8_t *)obj->data)[index];
+        R_ADV(1);
     }
-    op_caload:
+    op_caload: {
+        int32_t index = tp[0];
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) { R_SAVE(); goto load_null_array_excp; }
+        uint32_t length = obj->size >> 1;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        tp--;
+        tp[0] = ((uint16_t *)obj->data)[index];
+        R_ADV(1);
+    }
     op_saload: {
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto load_null_array_excp;
-        else if(index < 0 || index >= (obj->size / sizeof(int16_t))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int16_t)));
-            goto exception_handler;
-        }
-        stackPushInt32(((int16_t *)obj->data)[index]);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[0];
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) { R_SAVE(); goto load_null_array_excp; }
+        uint32_t length = obj->size >> 1;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        tp--;
+        tp[0] = ((int16_t *)obj->data)[index];
+        R_ADV(1);
     }
     op_istore:
-    op_fstore: {
-        uint32_t index = code[pc + 1];
-        locals[index] = stackPopInt32();
-        pc += 2;
-        goto *opcodes[code[pc]];
-    }
+    op_fstore:
+        lv[ip[1]] = *tp--;
+        R_ADV(2);
     op_lstore:
     op_dstore: {
-        uint32_t index = code[pc + 1];
-        *(uint64_t *)&locals[index] = stackPopInt64();
-        pc += 2;
-        goto *opcodes[code[pc]];
+        uint32_t n = ip[1];
+        lv[n] = tp[-1]; lv[n + 1] = tp[0]; tp -= 2;
+        R_ADV(2);
     }
-    op_astore: {
-        uint32_t index = code[pc + 1];
-        locals[index] = stackPopInt32();
-        pc += 2;
-        goto *opcodes[code[pc]];
-    }
+    op_astore:
+        lv[ip[1]] = *tp--;
+        R_ADV(2);
     op_istore_0:
-    op_fstore_0: {
-        locals[0] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_fstore_0:
+        lv[0] = *tp--;
+        R_ADV(1);
     op_istore_1:
-    op_fstore_1: {
-        locals[1] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_fstore_1:
+        lv[1] = *tp--;
+        R_ADV(1);
     op_istore_2:
-    op_fstore_2: {
-        locals[2] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_fstore_2:
+        lv[2] = *tp--;
+        R_ADV(1);
     op_istore_3:
-    op_fstore_3: {
-        locals[3] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_fstore_3:
+        lv[3] = *tp--;
+        R_ADV(1);
     op_lstore_0:
-    op_dstore_0: {
-        *(uint64_t *)&locals[0] = stackPopInt64();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_dstore_0:
+        lv[0] = tp[-1]; lv[1] = tp[0]; tp -= 2;
+        R_ADV(1);
     op_lstore_1:
-    op_dstore_1: {
-        *(uint64_t *)&locals[1] = stackPopInt64();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_dstore_1:
+        lv[1] = tp[-1]; lv[2] = tp[0]; tp -= 2;
+        R_ADV(1);
     op_lstore_2:
-    op_dstore_2: {
-        *(uint64_t *)&locals[2] = stackPopInt64();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_dstore_2:
+        lv[2] = tp[-1]; lv[3] = tp[0]; tp -= 2;
+        R_ADV(1);
     op_lstore_3:
-    op_dstore_3: {
-        *(uint64_t *)&locals[3] = stackPopInt64();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
-    op_astore_0: {
-        locals[0] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
-    op_astore_1: {
-        locals[1] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
-    op_astore_2: {
-        locals[2] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
-    op_astore_3: {
-        locals[3] = stackPopInt32();
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_dstore_3:
+        lv[3] = tp[-1]; lv[4] = tp[0]; tp -= 2;
+        R_ADV(1);
+    op_astore_0:
+        lv[0] = *tp--;
+        R_ADV(1);
+    op_astore_1:
+        lv[1] = *tp--;
+        R_ADV(1);
+    op_astore_2:
+        lv[2] = *tp--;
+        R_ADV(1);
+    op_astore_3:
+        lv[3] = *tp--;
+        R_ADV(1);
     op_iastore:
     op_fastore:
     op_aastore: {
-        int32_t value = stackPopInt32();
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto store_null_array_excp;
-        else if((index < 0) || (index >= (obj->size / sizeof(int32_t)))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int32_t)));
-            goto exception_handler;
-        }
-        ((int32_t *)obj->data)[index] = value;
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[-1];
+        JObject *obj = (JObject *)tp[-2];
+        if(obj == NULL) { R_SAVE(); goto store_null_array_excp; }
+        uint32_t length = obj->size >> 2;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        ((int32_t *)obj->data)[index] = tp[0];
+        tp -= 3;
+        R_ADV(1);
     }
     op_lastore:
     op_dastore: {
-        int64_t value = stackPopInt64();
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto store_null_array_excp;
-        else if((index < 0) || (index >= (obj->size / sizeof(int64_t)))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int64_t)));
-            goto exception_handler;
-        }
-        ((int64_t *)obj->data)[index] = value;
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[-2];
+        JObject *obj = (JObject *)tp[-3];
+        if(obj == NULL) { R_SAVE(); goto store_null_array_excp; }
+        uint32_t length = obj->size >> 3;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        ((int32_t *)obj->data)[2 * index] = tp[-1]; ((int32_t *)obj->data)[2 * index + 1] = tp[0];
+        tp -= 4;
+        R_ADV(1);
     }
     op_bastore: {
-        int32_t value = stackPopInt32();
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto store_null_array_excp;
-        else if((index < 0) || (index >= (obj->size / sizeof(int8_t)))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int8_t)));
-            goto exception_handler;
-        }
-        ((int8_t *)obj->data)[index] = value;
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[-1];
+        JObject *obj = (JObject *)tp[-2];
+        if(obj == NULL) { R_SAVE(); goto store_null_array_excp; }
+        uint32_t length = obj->size >> 0;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        ((int8_t *)obj->data)[index] = (int8_t)tp[0];
+        tp -= 3;
+        R_ADV(1);
     }
     op_castore:
     op_sastore: {
-        int32_t value = stackPopInt32();
-        int32_t index = stackPopInt32();
-        JObject *obj = stackPopObject();
-        if(obj == NULL)
-            goto store_null_array_excp;
-        else if((index < 0) || (index >= (obj->size / sizeof(int16_t)))) {
-            JClass *excpCls = flint->findClass(this, "java/lang/ArrayIndexOutOfBoundsException");
-            FExec::throwNew(excpCls, "Index %d out of bounds for length %d", index, (obj->size / sizeof(int16_t)));
-            goto exception_handler;
-        }
-        ((int16_t *)obj->data)[index] = value;
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t index = tp[-1];
+        JObject *obj = (JObject *)tp[-2];
+        if(obj == NULL) { R_SAVE(); goto store_null_array_excp; }
+        uint32_t length = obj->size >> 1;
+        if((uint32_t)index >= length) R_AIOOBE(index, length);
+        ((int16_t *)obj->data)[index] = (int16_t)tp[0];
+        tp -= 3;
+        R_ADV(1);
     }
     op_pop:
-        sp--;
-        pc++;
-        goto *opcodes[code[pc]];
+        tp--;
+        R_ADV(1);
     op_pop2:
-        sp -= 2;
-        pc++;
-        goto *opcodes[code[pc]];
-    op_dup: {
-        int32_t value = GET_STACK_VALUE(sp);
-        stackPushInt32(value);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+        tp -= 2;
+        R_ADV(1);
+    op_dup:
+        tp[1] = tp[0]; tp++;
+        R_ADV(1);
     op_dup_x1: {
-        int32_t value2 = GET_STACK_VALUE(sp - 1);
-        int32_t value1 = GET_STACK_VALUE(sp - 0);
-        stackPushInt32(value1);
-        SET_STACK_VALUE(sp - 1, value2);
-        SET_STACK_VALUE(sp - 2, value1);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t v1 = tp[0], v2 = tp[-1];
+        tp[1] = v1; tp[0] = v2; tp[-1] = v1; tp++;
+        R_ADV(1);
     }
     op_dup_x2: {
-        int32_t value3 = GET_STACK_VALUE(sp - 2);
-        int32_t value2 = GET_STACK_VALUE(sp - 1);
-        int32_t value1 = GET_STACK_VALUE(sp - 0);
-        stackPushInt32(value1);
-        SET_STACK_VALUE(sp - 1, value2);
-        SET_STACK_VALUE(sp - 2, value3);
-        SET_STACK_VALUE(sp - 3, value1);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t v1 = tp[0], v2 = tp[-1], v3 = tp[-2];
+        tp[1] = v1; tp[0] = v2; tp[-1] = v3; tp[-2] = v1; tp++;
+        R_ADV(1);
     }
-    op_dup2: {
-        int32_t value2 = GET_STACK_VALUE(sp - 1);
-        int32_t value1 = GET_STACK_VALUE(sp - 0);
-        stackPushInt32(value2);
-        stackPushInt32(value1);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_dup2:
+        tp[1] = tp[-1]; tp[2] = tp[0]; tp += 2;
+        R_ADV(1);
     op_dup2_x1: {
-        int32_t value3 = GET_STACK_VALUE(sp - 2);
-        int32_t value2 = GET_STACK_VALUE(sp - 1);
-        int32_t value1 = GET_STACK_VALUE(sp - 0);
-        stackPushInt32(value2);
-        stackPushInt32(value1);
-        SET_STACK_VALUE(sp - 2, value3);
-        SET_STACK_VALUE(sp - 3, value1);
-        SET_STACK_VALUE(sp - 4, value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t v1 = tp[0], v2 = tp[-1], v3 = tp[-2];
+        tp[2] = v1; tp[1] = v2; tp[0] = v3; tp[-1] = v1; tp[-2] = v2; tp += 2;
+        R_ADV(1);
     }
     op_dup2_x2: {
-        int32_t value4 = GET_STACK_VALUE(sp - 3);
-        int32_t value3 = GET_STACK_VALUE(sp - 2);
-        int32_t value2 = GET_STACK_VALUE(sp - 1);
-        int32_t value1 = GET_STACK_VALUE(sp - 0);
-        stackPushInt32(value2);
-        stackPushInt32(value1);
-        SET_STACK_VALUE(sp - 2, value3);
-        SET_STACK_VALUE(sp - 3, value4);
-        SET_STACK_VALUE(sp - 4, value1);
-        SET_STACK_VALUE(sp - 5, value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t v1 = tp[0], v2 = tp[-1], v3 = tp[-2], v4 = tp[-3];
+        tp[2] = v1; tp[1] = v2; tp[0] = v3; tp[-1] = v4; tp[-2] = v1; tp[-3] = v2; tp += 2;
+        R_ADV(1);
     }
-    op_iadd: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        stackPushInt32(value1 + value2);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_iadd:
+        tp[-1] = (int32_t)((uint32_t)tp[-1] + (uint32_t)tp[0]);
+        tp--;
+        R_ADV(1);
     op_ladd: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt64(value1 + value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        uint64_t a = (uint64_t)R_RD64(tp - 3), b = (uint64_t)R_RD64(tp - 1);
+        R_WR64(tp - 3, (int64_t)(a + b));
+        tp -= 2;
+        R_ADV(1);
     }
     op_fadd: {
-        float value2 = stackPopFloat();
-        float value1 = stackPopFloat();
-        stackPushFloat(value1 + value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        float r = R_F32(tp[-1]) + R_F32(tp[0]);
+        tp--;
+        tp[0] = R_I32(r);
+        R_ADV(1);
     }
     op_dadd: {
+        R_SAVE();
         double value2 = stackPopDouble();
         double value1 = stackPopDouble();
         stackPushDouble(value1 + value2);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
-    op_isub: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        stackPushInt32(value1 - value2);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_isub:
+        tp[-1] = (int32_t)((uint32_t)tp[-1] - (uint32_t)tp[0]);
+        tp--;
+        R_ADV(1);
     op_lsub: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt64(value1 - value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        uint64_t a = (uint64_t)R_RD64(tp - 3), b = (uint64_t)R_RD64(tp - 1);
+        R_WR64(tp - 3, (int64_t)(a - b));
+        tp -= 2;
+        R_ADV(1);
     }
     op_fsub: {
-        float value2 = stackPopFloat();
-        float value1 = stackPopFloat();
-        stackPushFloat(value1 - value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        float r = R_F32(tp[-1]) - R_F32(tp[0]);
+        tp--;
+        tp[0] = R_I32(r);
+        R_ADV(1);
     }
     op_dsub: {
+        R_SAVE();
         double value2 = stackPopDouble();
         double value1 = stackPopDouble();
         stackPushDouble(value1 - value2);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
-    op_imul: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        stackPushInt32(value1 * value2);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_imul:
+        tp[-1] = (int32_t)((uint32_t)tp[-1] * (uint32_t)tp[0]);
+        tp--;
+        R_ADV(1);
     op_lmul: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt64(value1 * value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        uint64_t a = (uint64_t)R_RD64(tp - 3), b = (uint64_t)R_RD64(tp - 1);
+        R_WR64(tp - 3, (int64_t)(a * b));
+        tp -= 2;
+        R_ADV(1);
     }
     op_fmul: {
-        float value2 = stackPopFloat();
-        float value1 = stackPopFloat();
-        stackPushFloat(value1 * value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        float r = R_F32(tp[-1]) * R_F32(tp[0]);
+        tp--;
+        tp[0] = R_I32(r);
+        R_ADV(1);
     }
     op_dmul: {
+        R_SAVE();
         double value2 = stackPopDouble();
         double value1 = stackPopDouble();
         stackPushDouble(value1 * value2);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_idiv: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        if(value2 == 0)
-            goto divided_by_zero_excp;
-        stackPushInt32(value1 / value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t b = tp[0];
+        if(b == 0) { R_SAVE(); goto divided_by_zero_excp; }
+        int32_t a = tp[-1];
+        tp[-1] = (b == -1) ? (int32_t)(0u - (uint32_t)a) : a / b;
+        tp--;
+        R_ADV(1);
     }
     op_ldiv: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        if(value2 == 0)
-            goto divided_by_zero_excp;
-        stackPushInt64(value1 / value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        int64_t b = R_RD64(tp - 1);
+        if(b == 0) { R_SAVE(); goto divided_by_zero_excp; }
+        int64_t a = R_RD64(tp - 3);
+        R_WR64(tp - 3, (b == -1) ? (int64_t)(0ull - (uint64_t)a) : a / b);
+        tp -= 2;
+        R_ADV(1);
     }
     op_fdiv: {
-        float value2 = stackPopFloat();
-        float value1 = stackPopFloat();
-        stackPushFloat(value1 / value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        float r = R_F32(tp[-1]) / R_F32(tp[0]);
+        tp--;
+        tp[0] = R_I32(r);
+        R_ADV(1);
     }
     op_ddiv: {
+        R_SAVE();
         double value2 = stackPopDouble();
         double value1 = stackPopDouble();
         stackPushDouble(value1 / value2);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_irem: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        if(value2 == 0)
-            goto divided_by_zero_excp;
-        stackPushInt32(value1 % value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t b = tp[0];
+        if(b == 0) { R_SAVE(); goto divided_by_zero_excp; }
+        int32_t a = tp[-1];
+        tp[-1] = (b == -1) ? 0 : a % b;
+        tp--;
+        R_ADV(1);
     }
     op_lrem: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        if(value2 == 0)
-            goto divided_by_zero_excp;
-        stackPushInt64(value1 % value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        int64_t b = R_RD64(tp - 1);
+        if(b == 0) { R_SAVE(); goto divided_by_zero_excp; }
+        int64_t a = R_RD64(tp - 3);
+        R_WR64(tp - 3, (b == -1) ? 0 : a % b);
+        tp -= 2;
+        R_ADV(1);
     }
     op_frem: {
+        R_SAVE();
         float value2 = stackPopFloat();
         float value1 = stackPopFloat();
         int32_t temp = (int32_t)(value1 / value2);
         stackPushFloat(value1 - (temp * value2));
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_drem: {
+        R_SAVE();
         double value2 = stackPopDouble();
         double value1 = stackPopDouble();
         int64_t temp = (int64_t)(value1 / value2);
         stackPushDouble(value1 - (temp * value2));
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_ineg:
-        stack[sp] = -stack[sp];
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[0] = (int32_t)(0u - (uint32_t)tp[0]);
+        R_ADV(1);
     op_lneg:
-        stackPushInt64(-stackPopInt64());
-        pc++;
-        goto *opcodes[code[pc]];
+        R_WR64(tp - 1, (int64_t)(0ull - (uint64_t)R_RD64(tp - 1)));
+        R_ADV(1);
     op_fneg:
-        stackPushFloat(-stackPopFloat());
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[0] ^= (int32_t)0x80000000;
+        R_ADV(1);
     op_dneg:
+        R_SAVE();
         stackPushDouble(-stackPopDouble());
         pc++;
-        goto *opcodes[code[pc]];
-    op_ishl: {
-        int32_t position = stackPopInt32();
-        int32_t value = stackPopInt32();
-        stackPushInt32(value << position);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+        { R_LOAD(); R_NEXT(); }
+    op_ishl:
+        tp[-1] = (int32_t)((uint32_t)tp[-1] << (tp[0] & 31));
+        tp--;
+        R_ADV(1);
     op_lshl: {
-        int32_t position = stackPopInt32();
-        int64_t value = stackPopInt64();
-        stackPushInt64(value << position);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t s = tp[0] & 63;
+        tp--;
+        R_WR64(tp - 1, (int64_t)((uint64_t)R_RD64(tp - 1) << s));
+        R_ADV(1);
     }
-    op_ishr: {
-        int32_t position = stackPopInt32();
-        int32_t value = stackPopInt32();
-        stackPushInt32(value >> position);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_ishr:
+        tp[-1] = tp[-1] >> (tp[0] & 31);
+        tp--;
+        R_ADV(1);
     op_lshr: {
-        int32_t position = stackPopInt32();
-        int64_t value = stackPopInt64();
-        stackPushInt64(value >> position);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t s = tp[0] & 63;
+        tp--;
+        R_WR64(tp - 1, R_RD64(tp - 1) >> s);
+        R_ADV(1);
     }
-    op_iushr: {
-        int32_t position = stackPopInt32();
-        uint32_t value = stackPopInt32();
-        stackPushInt32(value >> position);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_iushr:
+        tp[-1] = (int32_t)((uint32_t)tp[-1] >> (tp[0] & 31));
+        tp--;
+        R_ADV(1);
     op_lushr: {
-        int32_t position = stackPopInt32();
-        uint64_t value = stackPopInt64();
-        stackPushInt64(value >> position);
-        pc++;
-        goto *opcodes[code[pc]];
+        int32_t s = tp[0] & 63;
+        tp--;
+        R_WR64(tp - 1, (int64_t)((uint64_t)R_RD64(tp - 1) >> s));
+        R_ADV(1);
     }
-    op_iand: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        stackPushInt32(value1 & value2);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_iand:
+        tp[-1] = tp[-1] & tp[0];
+        tp--;
+        R_ADV(1);
     op_land: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt64(value1 & value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        uint64_t a = (uint64_t)R_RD64(tp - 3), b = (uint64_t)R_RD64(tp - 1);
+        R_WR64(tp - 3, (int64_t)(a & b));
+        tp -= 2;
+        R_ADV(1);
     }
-    op_ior: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        stackPushInt32(value1 | value2);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_ior:
+        tp[-1] = tp[-1] | tp[0];
+        tp--;
+        R_ADV(1);
     op_lor: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt64(value1 | value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        uint64_t a = (uint64_t)R_RD64(tp - 3), b = (uint64_t)R_RD64(tp - 1);
+        R_WR64(tp - 3, (int64_t)(a | b));
+        tp -= 2;
+        R_ADV(1);
     }
-    op_ixor: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        stackPushInt32(value1 ^ value2);
-        pc++;
-        goto *opcodes[code[pc]];
-    }
+    op_ixor:
+        tp[-1] = tp[-1] ^ tp[0];
+        tp--;
+        R_ADV(1);
     op_lxor: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt64(value1 ^ value2);
-        pc++;
-        goto *opcodes[code[pc]];
+        uint64_t a = (uint64_t)R_RD64(tp - 3), b = (uint64_t)R_RD64(tp - 1);
+        R_WR64(tp - 3, (int64_t)(a ^ b));
+        tp -= 2;
+        R_ADV(1);
     }
     op_iinc:
-        locals[code[pc + 1]] += (int8_t)code[pc + 2];
-        pc += 3;
-        goto *opcodes[code[pc]];
-    op_i2l:
-        stackPushInt64(stackPopInt32());
-        pc++;
-        goto *opcodes[code[pc]];
+        lv[ip[1]] += (int8_t)ip[2];
+        R_ADV(3);
+    op_i2l: {
+        int32_t v = tp[0];
+        tp[1] = v >> 31; tp++;
+        R_ADV(1);
+    }
     op_i2f: {
+        R_SAVE();
         float value = stack[sp];
         stack[sp] = *(int32_t *)&value;
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_i2d:
+        R_SAVE();
         stackPushDouble(stackPopInt32());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_l2i:
-        stackPushInt32(stackPopInt64());
-        pc++;
-        goto *opcodes[code[pc]];
+        tp--;
+        R_ADV(1);
     op_l2f:
+        R_SAVE();
         stackPushFloat(stackPopInt64());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_l2d:
+        R_SAVE();
         stackPushDouble(stackPopInt64());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_f2i:
+        R_SAVE();
         stack[sp] = *(float *)&stack[sp];
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_f2l:
+        R_SAVE();
         stackPushInt64(stackPopFloat());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_f2d:
+        R_SAVE();
         stackPushDouble(stackPopFloat());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_d2i:
+        R_SAVE();
         stackPushInt32(stackPopDouble());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_d2l:
+        R_SAVE();
         stackPushInt64(stackPopDouble());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_d2f:
+        R_SAVE();
         stackPushFloat(stackPopDouble());
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_i2b:
-        stack[sp] = (int8_t)stack[sp];
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[0] = (int8_t)tp[0];
+        R_ADV(1);
     op_i2c:
+        tp[0] = (uint16_t)tp[0];
+        R_ADV(1);
     op_i2s:
-        stack[sp] = (int16_t)stack[sp];
-        pc++;
-        goto *opcodes[code[pc]];
+        tp[0] = (int16_t)tp[0];
+        R_ADV(1);
     op_lcmp: {
-        int64_t value2 = stackPopInt64();
-        int64_t value1 = stackPopInt64();
-        stackPushInt32((value1 == value2) ? 0 : ((value1 < value2) ? -1 : 1));
-        pc++;
-        goto *opcodes[code[pc]];
+        int64_t a = R_RD64(tp - 3), b = R_RD64(tp - 1);
+        tp -= 3;
+        tp[0] = (a == b) ? 0 : ((a < b) ? -1 : 1);
+        R_ADV(1);
     }
     op_fcmpl:
     op_fcmpg: {
+        R_SAVE();
         float value2 = stackPopFloat();
         float value1 = stackPopFloat();
         if((*(uint32_t *)&value1 == FLOAT_NAN) || (*(uint32_t *)&value2 == FLOAT_NAN))
@@ -1772,10 +1733,11 @@ void FExec::exec(bool initOpcodeLabels) {
         else
             stackPushInt32(-1);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_dcmpl:
     op_dcmpg: {
+        R_SAVE();
         double value2 = stackPopDouble();
         double value1 = stackPopDouble();
         if((*(uint64_t *)&value1 == DOUBLE_NAN) || (*(uint64_t *)&value2 == DOUBLE_NAN))
@@ -1787,153 +1749,170 @@ void FExec::exec(bool initOpcodeLabels) {
         else
             stackPushInt32(-1);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_ifeq:
     op_ifnull:
-        pc += (!stackPopInt32()) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
+        { int32_t v = *tp--; R_BRANCH(v == 0); }
     op_ifne:
     op_ifnonnull:
-        pc += stackPopInt32() ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
+        { int32_t v = *tp--; R_BRANCH(v != 0); }
     op_iflt:
-        pc += (stackPopInt32() < 0) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
+        { int32_t v = *tp--; R_BRANCH(v < 0); }
     op_ifge:
-        pc += (stackPopInt32() >= 0) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
+        { int32_t v = *tp--; R_BRANCH(v >= 0); }
     op_ifgt:
-        pc += (stackPopInt32() > 0) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
+        { int32_t v = *tp--; R_BRANCH(v > 0); }
     op_ifle:
-        pc += (stackPopInt32() <= 0) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
+        { int32_t v = *tp--; R_BRANCH(v <= 0); }
     op_if_icmpeq:
-    op_if_acmpeq: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        pc += (value1 == value2) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
-    }
+    op_if_acmpeq:
+        { int32_t b = tp[0], a = tp[-1]; tp -= 2; R_BRANCH(a == b); }
     op_if_icmpne:
-    op_if_acmpne: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        pc += (value1 != value2) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
-    }
-    op_if_icmplt: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        pc += (value1 < value2) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
-    }
-    op_if_icmpge: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        pc += (value1 >= value2) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
-    }
-    op_if_icmpgt: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        pc += (value1 > value2) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
-    }
-    op_if_icmple: {
-        int32_t value2 = stackPopInt32();
-        int32_t value1 = stackPopInt32();
-        pc += (value1 <= value2) ? ARRAY_TO_INT16(&code[pc + 1]) : 3;
-        goto *opcodes[code[pc]];
-    }
+    op_if_acmpne:
+        { int32_t b = tp[0], a = tp[-1]; tp -= 2; R_BRANCH(a != b); }
+    op_if_icmplt:
+        { int32_t b = tp[0], a = tp[-1]; tp -= 2; R_BRANCH(a < b); }
+    op_if_icmpge:
+        { int32_t b = tp[0], a = tp[-1]; tp -= 2; R_BRANCH(a >= b); }
+    op_if_icmpgt:
+        { int32_t b = tp[0], a = tp[-1]; tp -= 2; R_BRANCH(a > b); }
+    op_if_icmple:
+        { int32_t b = tp[0], a = tp[-1]; tp -= 2; R_BRANCH(a <= b); }
     op_goto:
-        pc += ARRAY_TO_INT16(&code[pc + 1]);
-        goto *opcodes[code[pc]];
-    op_goto_w:
-        pc += ARRAY_TO_INT32(&code[pc + 1]);
-        goto *opcodes[code[pc]];
+        R_BRANCH(1);
+    op_goto_w: {
+        int32_t off = (int32_t)(((uint32_t)ip[1] << 24) | ((uint32_t)ip[2] << 16) | ((uint32_t)ip[3] << 8) | ip[4]);
+        ip += off;
+        if(off <= 0) ops = (const void *const *)opcodes;
+        R_NEXT();
+    }
     op_jsr:
+        R_SAVE();
         stackPushInt32(pc + 3);
         pc += ARRAY_TO_INT16(&code[pc + 1]);
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_jsrw:
+        R_SAVE();
         stackPushInt32(pc + 5);
         pc += ARRAY_TO_INT32(&code[pc + 1]);
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_ret:
+        R_SAVE();
         pc = locals[code[pc + 1]];
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     op_tableswitch: {
-        int32_t index = stackPopInt32();
-        uint8_t padding = (4 - ((pc + 1) % 4)) % 4;
-        const uint8_t *table = &code[pc + padding + 1];
+        int32_t index = *tp--;
+        uint32_t cpc = (uint32_t)(ip - code);
+        const uint8_t *table = &ip[1 + ((4 - ((cpc + 1) % 4)) % 4)];
         int32_t low = ARRAY_TO_INT32(&table[4]);
-        int32_t height = ARRAY_TO_INT32(&table[8]);
-        if(index < low || index > height) {
-            int32_t defaultOffset = ARRAY_TO_INT32(table);
-            pc += defaultOffset;
-            goto *opcodes[code[pc]];
-        }
-        table = &table[12 + (index - low) * 4];
-        pc += ARRAY_TO_INT32(table);
-        goto *opcodes[code[pc]];
+        int32_t high = ARRAY_TO_INT32(&table[8]);
+        int32_t off = (index < low || index > high) ? ARRAY_TO_INT32(table) : ARRAY_TO_INT32(&table[12 + (index - low) * 4]);
+        ip += off;
+        if(off <= 0) ops = (const void *const *)opcodes;
+        R_NEXT();
     }
     op_lookupswitch: {
-        int32_t key = stackPopInt32();
-        uint8_t padding = (4 - ((pc + 1) % 4)) % 4;
-        const uint8_t *table = &code[pc + padding + 1];
-        int32_t defaultPc = ARRAY_TO_INT32(table);
+        int32_t key = *tp--;
+        uint32_t cpc = (uint32_t)(ip - code);
+        const uint8_t *table = &ip[1 + ((4 - ((cpc + 1) % 4)) % 4)];
+        int32_t off = ARRAY_TO_INT32(table);
         int32_t npairs = ARRAY_TO_INT32(&table[4]);
         table = &table[8];
         while(npairs--) {
-            int32_t pairs = ARRAY_TO_INT32(table);
-            if(key == pairs) {
-                pc += ARRAY_TO_INT32(&table[4]);
-                goto *opcodes[code[pc]];
-            }
+            if(key == ARRAY_TO_INT32(table)) { off = ARRAY_TO_INT32(&table[4]); break; }
             table = &table[8];
         }
-        pc += defaultPc;
-        goto *opcodes[code[pc]];
+        ip += off;
+        if(off <= 0) ops = (const void *const *)opcodes;
+        R_NEXT();
     }
     op_ireturn:
     op_freturn: {
+        if(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT)) goto ireturn_slow;
+        {
+            int32_t v = *tp;
+            R_FAST_RETURN();
+            *++tp = v;
+            peakSp = (int32_t)(tp - stack);
+            ip = code + lr;
+            R_NEXT();
+        }
+    ireturn_slow:
+        R_SAVE();
         int32_t retVal = stackPopInt32();
-        restoreContext();
+        if(!(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT))) fastReturn(); else restoreContext();
         code = this->code;
         stackPushInt32(retVal);
         peakSp = sp;
         pc = lr;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_lreturn:
     op_dreturn: {
+        if(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT)) goto lreturn_slow;
+        {
+            int32_t lo = tp[-1], hi = tp[0];
+            R_FAST_RETURN();
+            tp[1] = lo; tp[2] = hi; tp += 2;
+            peakSp = (int32_t)(tp - stack);
+            ip = code + lr;
+            R_NEXT();
+        }
+    lreturn_slow:
+        R_SAVE();
         int64_t retVal = stackPopInt64();
-        restoreContext();
+        if(!(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT))) fastReturn(); else restoreContext();
         code = this->code;
         stackPushInt64(retVal);
         peakSp = sp;
         pc = lr;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_areturn: {
+        if(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT)) goto areturn_slow;
+        {
+            int32_t v = *tp;
+            R_FAST_RETURN();
+            *++tp = v;
+            peakSp = (int32_t)(tp - stack);
+            ip = code + lr;
+            R_NEXT();
+        }
+    areturn_slow:
+        R_SAVE();
         int32_t retVal = (int32_t)stackPopObject();
-        restoreContext();
+        if(!(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT))) fastReturn(); else restoreContext();
         code = this->code;
         stackPushObject((JObject *)retVal);
         peakSp = sp;
         pc = lr;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_return: {
-        restoreContext();
+        if(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT)) goto vreturn_slow;
+        {
+            
+            R_FAST_RETURN();
+            
+            peakSp = (int32_t)(tp - stack);
+            ip = code + lr;
+            R_NEXT();
+        }
+    vreturn_slow:
+        R_SAVE();
+        if(!(method->accessFlag & (METHOD_SYNCHRONIZED | METHOD_CLINIT))) fastReturn(); else restoreContext();
         code = this->code;
         peakSp = sp;
         pc = lr;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_getstatic: {
+        R_SAVE();
         ConstField *constField = method->loader->getConstField(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constField == NULL) goto exception_handler;
         ClassLoader *clsLoader = constField->loader;
@@ -1946,23 +1925,28 @@ void FExec::exec(bool initOpcodeLabels) {
         if(initStatus == INITIALIZED || (initStatus == INITIALIZING && clsLoader->monitorOwnId == (uint32_t)this)) {
             FieldValue *fieldValue = clsLoader->getStaticField(this, constField);
             if(fieldValue == NULL) goto exception_handler;
+            if(initStatus == INITIALIZED && code[pc] == OP_GETSTATIC) {
+                char d = constField->nameAndType->desc[0];
+                constField->staticValue = fieldValue;
+                ((uint8_t *)code)[pc] = (d == 'J' || d == 'D') ? OP_GETSTATIC_Q64 : (d == 'L' || d == '[') ? OP_GETSTATIC_QA : OP_GETSTATIC_Q32;
+            }
             switch(constField->nameAndType->desc[0]) {
                 case 'J':
                 case 'D': {
                     stackPushInt64(fieldValue->getInt64());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
                 case 'L':
                 case '[': {
                     stackPushObject(fieldValue->getObj());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
                 default: {
                     stackPushInt32(fieldValue->getInt32());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
             }
         }
@@ -1970,16 +1954,17 @@ void FExec::exec(bool initOpcodeLabels) {
             invokeStaticCtor(clsLoader);
             if(excp != NULL) goto exception_handler;
             code = this->code;
-            goto *opcodes[code[pc]];
+            { R_LOAD(); R_NEXT(); }
         }
         FlintAPI::Thread::yield();
         if(FExec::hasTerminateRequest()) {
             // TODO - ERROR
             return;
         }
-        goto *opcodeLabels[OP_GETSTATIC];
+        { R_LOAD(); goto *opcodeLabels[OP_GETSTATIC]; }
     }
     op_putstatic: {
+        R_SAVE();
         ConstField *constField = method->loader->getConstField(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constField == NULL) goto exception_handler;
         ClassLoader *clsLoader = constField->loader;
@@ -1992,35 +1977,45 @@ void FExec::exec(bool initOpcodeLabels) {
         if(initStatus == INITIALIZED || (initStatus == INITIALIZING && clsLoader->monitorOwnId == (uint32_t)this)) {
             FieldValue *fieldValue = clsLoader->getStaticField(this, constField);
             if(fieldValue == NULL) goto exception_handler;
+            if(initStatus == INITIALIZED && code[pc] == OP_PUTSTATIC) {
+                char d = constField->nameAndType->desc[0];
+                constField->staticValue = fieldValue;
+                ((uint8_t *)code)[pc] = (d == 'J' || d == 'D') ? OP_PUTSTATIC_Q64 : (d == 'Z' || d == 'B') ? OP_PUTSTATIC_QB :
+                                        (d == 'C') ? OP_PUTSTATIC_QC : (d == 'S') ? OP_PUTSTATIC_QS : OP_PUTSTATIC_Q32;
+            }
             switch(constField->nameAndType->desc[0]) {
                 case 'Z':
                 case 'B': {
                     fieldValue->setInt32((int8_t)stackPopInt32());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
-                case 'C':
+                case 'C': {
+                    fieldValue->setInt32((uint16_t)stackPopInt32());     /* char is unsigned */
+                    pc += 3;
+                    { R_LOAD(); R_NEXT(); }
+                }
                 case 'S': {
                     fieldValue->setInt32((int16_t)stackPopInt32());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
                 case 'J':
                 case 'D': {
                     fieldValue->setInt64(stackPopInt64());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
                 case 'L':
                 case '[': {
                     fieldValue->setObj(stackPopObject());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
                 default: {
                     fieldValue->setInt32(stackPopInt32());
                     pc += 3;
-                    goto *opcodes[code[pc]];
+                    { R_LOAD(); R_NEXT(); }
                 }
             }
         }
@@ -2028,16 +2023,17 @@ void FExec::exec(bool initOpcodeLabels) {
             invokeStaticCtor(clsLoader);
             if(excp != NULL) goto exception_handler;
             code = this->code;
-            goto *opcodes[code[pc]];
+            { R_LOAD(); R_NEXT(); }
         }
         FlintAPI::Thread::yield();
         if(FExec::hasTerminateRequest()) {
             // TODO - ERROR
             return;
         }
-        goto *opcodeLabels[OP_PUTSTATIC];
+        { R_LOAD(); goto *opcodeLabels[OP_PUTSTATIC]; }
     }
     op_getfield: {
+        R_SAVE();
         ConstField *constField = method->loader->getConstField(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constField == NULL) goto exception_handler;
         JObject *obj = stackPopObject();
@@ -2049,27 +2045,32 @@ void FExec::exec(bool initOpcodeLabels) {
         }
         FieldValue *fieldValue = obj->getField(this, constField);
         if(fieldValue == NULL) goto exception_handler;
+        if(code[pc] == OP_GETFIELD && constField->isResolved()) {
+            char d = constField->nameAndType->desc[0];
+            ((uint8_t *)code)[pc] = (d == 'J' || d == 'D') ? OP_GETFIELD_Q64 : (d == 'L' || d == '[') ? OP_GETFIELD_QA : OP_GETFIELD_Q32;
+        }
         switch(constField->nameAndType->desc[0]) {
             case 'J':
             case 'D': {
                 stackPushInt64(fieldValue->getInt64());
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case 'L':
             case '[': {
                 stackPushObject(fieldValue->getObj());
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             default: {
                 stackPushInt32(fieldValue->getInt32());
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
         }
     }
     op_putfield: {
+        R_SAVE();
         ConstField *constField = method->loader->getConstField(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constField == NULL) goto exception_handler;
         switch(constField->nameAndType->desc[0]) {
@@ -2085,8 +2086,9 @@ void FExec::exec(bool initOpcodeLabels) {
                 FieldValue *fieldValue = obj->getField(this, constField);
                 if(fieldValue == NULL) goto exception_handler;
                 fieldValue->setInt32((int8_t)value);
+                if(code[pc] == OP_PUTFIELD && constField->isResolved()) ((uint8_t *)code)[pc] = OP_PUTFIELD_QB;
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case 'C':
             case 'S': {
@@ -2099,9 +2101,11 @@ void FExec::exec(bool initOpcodeLabels) {
                 }
                 FieldValue *fieldValue = obj->getField(this, constField);
                 if(fieldValue == NULL) goto exception_handler;
-                fieldValue->setInt32((int16_t)value);
+                bool isChar = constField->nameAndType->desc[0] == 'C';
+                fieldValue->setInt32(isChar ? (int32_t)(uint16_t)value : (int32_t)(int16_t)value);   /* char is unsigned */
+                if(code[pc] == OP_PUTFIELD && constField->isResolved()) ((uint8_t *)code)[pc] = isChar ? OP_PUTFIELD_QC : OP_PUTFIELD_QS;
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case 'J':
             case 'D': {
@@ -2115,8 +2119,9 @@ void FExec::exec(bool initOpcodeLabels) {
                 FieldValue *fieldValue = obj->getField(this, constField);
                 if(fieldValue == NULL) goto exception_handler;
                 fieldValue->setInt64(value);
+                if(code[pc] == OP_PUTFIELD && constField->isResolved()) ((uint8_t *)code)[pc] = OP_PUTFIELD_Q64;
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case 'L':
             case '[': {
@@ -2130,8 +2135,9 @@ void FExec::exec(bool initOpcodeLabels) {
                 FieldValue *fieldValue = obj->getField(this, constField);
                 if(fieldValue == NULL) goto exception_handler;
                 fieldValue->setObj(value);
+                if(code[pc] == OP_PUTFIELD && constField->isResolved()) ((uint8_t *)code)[pc] = OP_PUTFIELD_Q32;
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             default: {
                 int32_t value = stackPopInt32();
@@ -2144,97 +2150,303 @@ void FExec::exec(bool initOpcodeLabels) {
                 FieldValue *fieldValue = obj->getField(this, constField);
                 if(fieldValue == NULL) goto exception_handler;
                 fieldValue->setInt32(value);
+                if(code[pc] == OP_PUTFIELD && constField->isResolved()) ((uint8_t *)code)[pc] = OP_PUTFIELD_Q32;
                 pc += 3;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
         }
     }
+    /* ---- quickened field access (see OP_GETFIELD_Q32 in flint_opcodes.h). A null receiver
+     * goes back to the slow handler, which raises the NullPointerException. ---- */
+    op_getfield_q32: {
+        JObject *obj = (JObject *)tp[0];
+        if(obj == NULL) goto *opcodeLabels[OP_GETFIELD];
+        tp[0] = (int32_t)((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()].value;
+        R_ADV(3);
+    }
+    op_getfield_qa: {
+        JObject *obj = (JObject *)tp[0];
+        if(obj == NULL) goto *opcodeLabels[OP_GETFIELD];
+        JObject *v = (JObject *)((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()].value;
+        tp[0] = (int32_t)v;
+        if(v != NULL && (v->prot & 0x02)) { R_SAVE(); flint->clearProtLv2(v); }
+        R_ADV(3);
+    }
+    op_getfield_q64: {
+        JObject *obj = (JObject *)tp[0];
+        if(obj == NULL) goto *opcodeLabels[OP_GETFIELD];
+        FieldValue *fv = &((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()];
+        tp[0] = (int32_t)fv[0].value; tp[1] = (int32_t)fv[1].value; tp++;
+        R_ADV(3);
+    }
+    op_putfield_q32: {
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) goto *opcodeLabels[OP_PUTFIELD];
+        ((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()].value = (uint32_t)tp[0];
+        tp -= 2;
+        R_ADV(3);
+    }
+    op_putfield_qb: {
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) goto *opcodeLabels[OP_PUTFIELD];
+        ((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()].value = (uint32_t)(int32_t)(int8_t)tp[0];
+        tp -= 2;
+        R_ADV(3);
+    }
+    op_putfield_qc: {
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) goto *opcodeLabels[OP_PUTFIELD];
+        ((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()].value = (uint32_t)(uint16_t)tp[0];
+        tp -= 2;
+        R_ADV(3);
+    }
+    op_putfield_qs: {
+        JObject *obj = (JObject *)tp[-1];
+        if(obj == NULL) goto *opcodeLabels[OP_PUTFIELD];
+        ((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()].value = (uint32_t)(int32_t)(int16_t)tp[0];
+        tp -= 2;
+        R_ADV(3);
+    }
+    op_putfield_q64: {
+        JObject *obj = (JObject *)tp[-2];
+        if(obj == NULL) goto *opcodeLabels[OP_PUTFIELD];
+        FieldValue *fv = &((FieldsData *)obj->data)->fields[method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->slot()];
+        fv[0].value = (uint32_t)tp[-1]; fv[1].value = (uint32_t)tp[0];
+        tp -= 3;
+        R_ADV(3);
+    }
+    op_getstatic_q32:
+        *++tp = (int32_t)method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue->value;
+        R_ADV(3);
+    op_getstatic_qa: {
+        JObject *v = (JObject *)method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue->value;
+        *++tp = (int32_t)v;
+        if(v != NULL && (v->prot & 0x02)) { R_SAVE(); flint->clearProtLv2(v); }
+        R_ADV(3);
+    }
+    op_getstatic_q64: {
+        FieldValue *fv = method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue;
+        tp[1] = (int32_t)fv[0].value; tp[2] = (int32_t)fv[1].value; tp += 2;
+        R_ADV(3);
+    }
+    op_putstatic_q32:
+        method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue->value = (uint32_t)tp[0];
+        tp--;
+        R_ADV(3);
+    op_putstatic_qb:
+        method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue->value = (uint32_t)(int32_t)(int8_t)tp[0];
+        tp--;
+        R_ADV(3);
+    op_putstatic_qc:
+        method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue->value = (uint32_t)(uint16_t)tp[0];
+        tp--;
+        R_ADV(3);
+    op_putstatic_qs:
+        method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue->value = (uint32_t)(int32_t)(int16_t)tp[0];
+        tp--;
+        R_ADV(3);
+    op_putstatic_q64: {
+        FieldValue *fv = method->loader->quickConstField((uint16_t)((ip[1] << 8) | ip[2]))->staticValue;
+        fv[0].value = (uint32_t)tp[-1]; fv[1].value = (uint32_t)tp[0];
+        tp -= 2;
+        R_ADV(3);
+    }
     op_invokevirtual: {
-        ConstMethod *constMethod = method->loader->getConstMethod(this, ARRAY_TO_INT16(&code[pc + 1]));
+        {
+            uint16_t idx = (uint16_t)((ip[1] << 8) | ip[2]);
+            if(method->loader->isConstResolved(idx)) {
+                ConstMethod *cm = (ConstMethod *)method->loader->constValue(idx);
+                uint32_t argc = cm->argc;
+                JObject *obj = (JObject *)tp[-(int32_t)argc];
+                if(obj != NULL && obj->type != NULL) {
+                    MethodInfo *mi = icPeek(obj->type, cm->nameAndType);
+                    if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS)) R_FAST_CALL(mi, argc + 1, 3, invokevirtual_slow);
+                }
+            }
+        }
+    invokevirtual_slow:
+        R_SAVE();
+        ConstMethod *constMethod = method->loader->constMethodFast(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constMethod == NULL) goto exception_handler;
+        {
+            uint32_t argc = constMethod->argc;
+            JObject *obj = (JObject *)stack[sp - (int32_t)argc];
+            if(obj != NULL && obj->type != NULL) {
+                MethodInfo *mi = icPeek(obj->type, constMethod->nameAndType);
+                if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS) && fastCall(mi, argc + 1, pc + 3)) {
+                    code = this->code;
+                    { R_LOAD(); R_NEXT(); }
+                }
+            }
+        }
         invokeVirtual(constMethod);
         if(excp != NULL) goto exception_handler;
         code = this->code;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_invokespecial: {
-        ConstMethod *constMethod = method->loader->getConstMethod(this, ARRAY_TO_INT16(&code[pc + 1]));
+        {
+            uint16_t idx = (uint16_t)((ip[1] << 8) | ip[2]);
+            if(method->loader->isConstResolved(idx)) {
+                ConstMethod *cm = (ConstMethod *)method->loader->constValue(idx);
+                MethodInfo *mi = cm->methodInfo;
+                uint32_t argc = (uint32_t)cm->argc + 1;
+                if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS) && tp[1 - (int32_t)argc] != 0)
+                    R_FAST_CALL(mi, argc, 3, invokespecial_slow);
+            }
+        }
+    invokespecial_slow:
+        R_SAVE();
+        ConstMethod *constMethod = method->loader->constMethodFast(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constMethod == NULL) goto exception_handler;
+        {
+            MethodInfo *mi = constMethod->methodInfo;
+            uint32_t argc = constMethod->argc + 1;
+            if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS) && stack[sp - (int32_t)argc + 1] != 0 &&
+               fastCall(mi, argc, pc + 3)) {
+                code = this->code;
+                { R_LOAD(); R_NEXT(); }
+            }
+        }
         invokeSpecial(constMethod);
         if(excp != NULL) goto exception_handler;
         code = this->code;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_invokestatic: {
-        ConstMethod *constMethod = method->loader->getConstMethod(this, ARRAY_TO_INT16(&code[pc + 1]));
+        {
+            uint16_t idx = (uint16_t)((ip[1] << 8) | ip[2]);
+            if(method->loader->isConstResolved(idx)) {
+                ConstMethod *cm = (ConstMethod *)method->loader->constValue(idx);
+                MethodInfo *mi = cm->methodInfo;
+                if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS)) R_FAST_CALL(mi, cm->argc, 3, invokestatic_slow);
+            }
+        }
+    invokestatic_slow:
+        R_SAVE();
+        ConstMethod *constMethod = method->loader->constMethodFast(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(constMethod == NULL) goto exception_handler;
+        {
+            MethodInfo *mi = constMethod->methodInfo;
+            if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS) && fastCall(mi, constMethod->argc, pc + 3)) {
+                code = this->code;
+                { R_LOAD(); R_NEXT(); }
+            }
+        }
         invokeStatic(constMethod);
         if(excp != NULL) goto exception_handler;
         code = this->code;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_invokeinterface: {
-        ConstInterfaceMethod *interfaceMethod = method->loader->getConstInterfaceMethod(this, ARRAY_TO_INT16(&code[pc + 1]));
+        {
+            uint16_t idx = (uint16_t)((ip[1] << 8) | ip[2]);
+            if(method->loader->isConstResolved(idx)) {
+                ConstInterfaceMethod *cm = (ConstInterfaceMethod *)method->loader->constValue(idx);
+                uint32_t count = ip[3];
+                JObject *obj = (JObject *)tp[1 - (int32_t)count];
+                if(obj != NULL && obj->type != NULL) {
+                    MethodInfo *mi = icPeek(obj->type, cm->nameAndType);
+                    if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS)) R_FAST_CALL(mi, count, 5, invokeinterface_slow);
+                }
+            }
+        }
+    invokeinterface_slow:
+        R_SAVE();
+        ConstInterfaceMethod *interfaceMethod = method->loader->constInterfaceMethodFast(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(interfaceMethod == NULL) goto exception_handler;
         uint8_t count = code[pc + 3];
+        {
+            JObject *obj = (JObject *)stack[sp - (int32_t)count + 1];
+            if(obj != NULL && obj->type != NULL) {
+                MethodInfo *mi = icPeek(obj->type, interfaceMethod->nameAndType);
+                if(mi != NULL && !(mi->accessFlag & FAST_CALL_FLAGS) && fastCall(mi, count, pc + 5)) {
+                    code = this->code;
+                    { R_LOAD(); R_NEXT(); }
+                }
+            }
+        }
         invokeInterface(interfaceMethod, count);
         if(excp != NULL) goto exception_handler;
         code = this->code;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
+    
     }
     op_invokedynamic: {
+        R_SAVE();
         // TODO
-        // goto *opcodes[code[pc]];
+        // { R_LOAD(); R_NEXT(); }
         JClass *excpCls = flint->findClass(this, "java/lang/UnsupportedOperationException");
         FExec::throwNew(excpCls, "Invokedynamic instructions are not supported");
         goto exception_handler;
     }
     op_new: {
+        R_SAVE();
         JClass *cls = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
         JObject *obj = flint->newObject(this, cls);
         if(obj == NULL) goto exception_handler;
         stackPushObject(obj);
         pc += 3;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_newarray: {
+        R_SAVE();
         static constexpr const char *primArrayTypeName[] = {"[Z", "[C", "[F", "[D", "[B", "[S", "[I", "[J"};
         int32_t count = stackPopInt32();
         if(count < 0)
             goto negative_array_size_excp;
         uint8_t atype = code[pc + 1];
-        JObject *obj = flint->newArray(this, flint->findClass(this, primArrayTypeName[atype - 4]), count);
+        JClass *arrCls = primArrayCls[(atype - 4) & 7];
+        if(arrCls == NULL) {
+            arrCls = flint->findClass(this, primArrayTypeName[atype - 4]);
+            if(arrCls == NULL) goto exception_handler;
+            primArrayCls[(atype - 4) & 7] = arrCls;
+        }
+        JObject *obj = flint->newArray(this, arrCls, count);
         if(obj == NULL) goto exception_handler;
         obj->clearData();
         stackPushObject(obj);
         pc += 2;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_anewarray: {
+        R_SAVE();
         int32_t count = stackPopInt32();
         if(count < 0)
             goto negative_array_size_excp;
         JClass *cls = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(cls == NULL) goto exception_handler;
-        cls = flint->findClassOfArray(this, cls->getTypeName(), 1);
+        ArrEntry *ae = &arrCache[((uint32_t)cls >> 4) & 15];
+        if(ae->comp == cls) cls = ae->arr;
+        else {
+            JClass *comp = cls;
+            cls = flint->findClassOfArray(this, cls->getTypeName(), 1);
+            if(cls == NULL) goto exception_handler;
+            ae->comp = comp; ae->arr = cls;
+        }
         JObject *array = flint->newArray(this, cls, count);
         if(array == NULL) goto exception_handler;
         array->clearData();
         stackPushObject(array);
         pc += 3;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_arraylength: {
-        JObject *obj = stackPopObject();
+        JObject *obj = (JObject *)tp[0];
         if(obj == NULL) {
+            R_SAVE();
             FExec::throwNew(flint->findClass(this, "java/lang/NullPointerException"), "Cannot read the array length from null object");
             goto exception_handler;
         }
-        stackPushInt32(obj->size / obj->type->componentSize());
-        pc++;
-        goto *opcodes[code[pc]];
+        uint8_t cs = obj->type->componentSize();
+        tp[0] = (int32_t)(obj->size >> ((cs >> 1) - (cs >> 3)));
+        R_ADV(1);
     }
     op_athrow: {
+        R_SAVE();
         excp = (JThrowable *)stackPopObject();
         if(excp == NULL)
             FExec::throwNew(flint->findClass(this, "java/lang/NullPointerException"), "Cannot throw exception by null object");
@@ -2285,7 +2497,7 @@ void FExec::exec(bool initOpcodeLabels) {
                         stackPushObject(obj);
                         peakSp = sp;
                         excp = NULL;
-                        goto *opcodes[code[pc]];
+                        { R_LOAD(); R_NEXT(); }
                     }
                 }
             }
@@ -2301,6 +2513,7 @@ void FExec::exec(bool initOpcodeLabels) {
         }
     }
     op_checkcast: {
+        R_SAVE();
         JObject *obj = (JObject *)stack[sp];
         if(obj != 0) {
             JClass *catchType = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
@@ -2315,14 +2528,15 @@ void FExec::exec(bool initOpcodeLabels) {
             }
         }
         pc += 3;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_instanceof: {
+        R_SAVE();
         JObject *obj = stackPopObject();
         if(obj == NULL) {                       /* JVMS: null instanceof T == 0 (was a NULL deref) */
             stackPushInt32(0);
             pc += 3;
-            goto *opcodes[code[pc]];
+            { R_LOAD(); R_NEXT(); }
         }
         JClass *type = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
         if(type == NULL) goto exception_handler;   /* class could not be loaded */
@@ -2334,9 +2548,10 @@ void FExec::exec(bool initOpcodeLabels) {
             stackPushInt32(0);
         }
         pc += 3;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_monitorenter: {
+        R_SAVE();
         JObject *obj = (JObject *)GET_STACK_VALUE(sp);
         if(obj == NULL) {
             FExec::throwNew(flint->findClass(this, "java/lang/NullPointerException"), "Cannot enter synchronized block by null object");
@@ -2345,76 +2560,79 @@ void FExec::exec(bool initOpcodeLabels) {
         if(lockObject(obj) == false) {
             if(excp != NULL) goto exception_handler;
             FlintAPI::Thread::yield();
-            goto *opcodes[code[pc]];
+            { R_LOAD(); R_NEXT(); }
         }
         stackPopObject();
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_monitorexit: {
+        R_SAVE();
         JObject *obj = stackPopObject();
         unlockObject(obj);
         pc++;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_wide: {
+        R_SAVE();
         switch((FlintOpCode)code[pc + 1]) {
             case OP_IINC: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 locals[index] += ARRAY_TO_INT16(&code[pc + 4]);
                 pc += 6;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_ALOAD: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 stackPushObject((JObject *)locals[index]);
                 pc += 4;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_FLOAD:
             case OP_ILOAD: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 stackPushInt32(locals[index]);
                 pc += 4;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_LLOAD:
             case OP_DLOAD: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 stackPushInt64(*(int64_t *)&locals[index]);
                 pc += 4;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_ASTORE: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 locals[index] = stackPopInt32();
                 pc += 4;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_FSTORE:
             case OP_ISTORE: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 locals[index] = stackPopInt32();
                 pc += 4;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_LSTORE:
             case OP_DSTORE: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 *(uint64_t *)&locals[index] = stackPopInt64();
                 pc += 4;
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             case OP_RET: {
                 uint16_t index = ARRAY_TO_INT16(&code[pc + 2]);
                 pc = locals[index];
-                goto *opcodes[code[pc]];
+                { R_LOAD(); R_NEXT(); }
             }
             default:
-                goto op_unknow;
+                { R_LOAD(); goto op_unknow; }
         }
     }
     op_multianewarray: {
+        R_SAVE();
         JClass *cls = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
         uint8_t dimensions = code[pc + 3];
         for(int32_t i = 0; i < dimensions; i++) {
@@ -2426,12 +2644,13 @@ void FExec::exec(bool initOpcodeLabels) {
         sp -= dimensions;
         stackPushObject(array);
         pc += 4;
-        goto *opcodes[code[pc]];
+        { R_LOAD(); R_NEXT(); }
     }
     op_breakpoint: {
+        R_SAVE();
         if(!dbg) {
             pc++;
-            goto *opcodes[code[pc]];
+            { R_LOAD(); R_NEXT(); }
         }
         dbg->hitBreakpoint(this);
         if(FExec::hasTerminateRequest()) {
@@ -2451,6 +2670,7 @@ void FExec::exec(bool initOpcodeLabels) {
         goto *opcodeLabels[op];
     }
     op_breakpoint_dummy: {
+        R_SAVE();
         uint8_t op = code[pc];
         if(op == OP_BREAKPOINT_DUMMY) {
             ((uint8_t *)code)[pc] = OP_BREAKPOINT;
@@ -2459,6 +2679,7 @@ void FExec::exec(bool initOpcodeLabels) {
         goto *opcodeLabels[op];
     }
     op_unknow: {
+        R_SAVE();
         FExec::throwNew(flint->findClass(this, "java/lang/ClassFormatError"), "Invalid opcode %u", code[pc]);
         return;
     }
@@ -2479,7 +2700,24 @@ void FExec::exec(bool initOpcodeLabels) {
         goto exception_handler;
     }
     op_exit:
+        R_SAVE();
         return;
+    op_swap: {
+        int32_t t = tp[0]; tp[0] = tp[-1]; tp[-1] = t;
+        R_ADV(1);
+    }
+#undef R_SAVE
+#undef R_LOAD
+#undef R_NEXT
+#undef R_ADV
+#undef R_BRANCH
+#undef R_RD64
+#undef R_WR64
+#undef R_F32
+#undef R_I32
+#undef R_AIOOBE
+#undef R_FAST_CALL
+#undef R_FAST_RETURN
 }
 
 void FExec::runTask(FExec *exec) {

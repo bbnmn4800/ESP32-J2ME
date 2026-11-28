@@ -53,6 +53,13 @@ private:
 public:
     uint32_t monitorOwnId;
     uint32_t monitorCount;
+    /* Instance-field layout of the whole hierarchy, built once (prepareInstanceLayout):
+     * newObject copies this template instead of walking the superclasses on every `new`. */
+    class FieldValue *instTemplate;
+    uint16_t instCount;
+    uint16_t instObjCount;
+    volatile uint8_t instReady;
+    bool prepareInstanceLayout(FExec *ctx);
 private:
     class Flint * const flint;
     ConstPool *poolTable;
@@ -77,6 +84,24 @@ public:
 
     ConstNameAndType *getConstNameAndType(FExec *ctx, uint16_t poolIndex);
     ConstField *getConstField(FExec *ctx, uint16_t poolIndex);
+    /* Inline fast paths for the interpreter: a resolved pool entry is returned without a call;
+     * unresolved ones (tag bit 0x80) go through the locked slow path. */
+    ConstMethod *constMethodFast(FExec *ctx, uint16_t poolIndex) {
+        const ConstPool &p = poolTable[poolIndex - 1];
+        return (p.tag & 0x80) ? getConstMethod(ctx, poolIndex) : (ConstMethod *)p.value;
+    }
+    ConstInterfaceMethod *constInterfaceMethodFast(FExec *ctx, uint16_t poolIndex) {
+        const ConstPool &p = poolTable[poolIndex - 1];
+        return (p.tag & 0x80) ? getConstInterfaceMethod(ctx, poolIndex) : (ConstInterfaceMethod *)p.value;
+    }
+    ConstField *constFieldFast(FExec *ctx, uint16_t poolIndex) {
+        const ConstPool &p = poolTable[poolIndex - 1];
+        return (p.tag & 0x80) ? getConstField(ctx, poolIndex) : (ConstField *)p.value;
+    }
+    bool isConstResolved(uint16_t poolIndex) const { return !(poolTable[poolIndex - 1].tag & 0x80); }
+    uint32_t constValue(uint16_t poolIndex) const { return poolTable[poolIndex - 1].value; }
+    /* Already-resolved field reference (quickened instructions only: no checks, no lock). */
+    ConstField *quickConstField(uint16_t poolIndex) const { return (ConstField *)poolTable[poolIndex - 1].value; }
     ConstMethod *getConstMethod(FExec *ctx, uint16_t poolIndex);
     ConstInterfaceMethod *getConstInterfaceMethod(FExec *ctx, uint16_t poolIndex);
 

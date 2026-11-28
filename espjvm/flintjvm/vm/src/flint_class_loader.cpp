@@ -61,6 +61,10 @@ ClassLoader::ClassLoader(Flint *flint) : DictNode(), flint(flint) {
     hash = 0;
     monitorOwnId = 0;
     monitorCount = 0;
+    instTemplate = NULL;
+    instCount = 0;
+    instObjCount = 0;
+    instReady = 0;
     poolTable = NULL;
     interfaces = NULL;
     fields = NULL;
@@ -708,7 +712,27 @@ void ClassLoader::clearStaticFields(void) {
     }
 }
 
+bool ClassLoader::prepareInstanceLayout(FExec *ctx) {
+    if(instReady) return true;
+    flint->lock();
+    if(!instReady) {
+        FieldsData fd;
+        if(!fd.initNonStatic(flint, ctx, this)) {
+            fd.destroy(flint);
+            flint->unlock();
+            return false;
+        }
+        instTemplate = fd.fields;           /* ownership moves to the loader */
+        instCount = fd.count;
+        instObjCount = fd.objCount;
+        instReady = 1;
+    }
+    flint->unlock();
+    return true;
+}
+
 ClassLoader::~ClassLoader(void) {
+    if(instTemplate) flint->free(instTemplate);
     if(poolCount && poolTable) {
         for(uint32_t i = 0; i < poolCount; i++) {
             switch(poolTable[i].tag) {

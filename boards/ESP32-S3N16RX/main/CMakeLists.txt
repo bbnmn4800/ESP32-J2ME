@@ -25,6 +25,7 @@ idf_component_register(
     SRCS "../../../espjvm/j2me/j2me_jar.cpp"
     SRCS "../../../espjvm/j2me/j2me_boot.cpp"
     SRCS "../../../espjvm/j2me/flint_native_pix.cpp"
+    SRCS "../../../espjvm/j2me/j2me_console.cpp"
 
     SRCS ${COMMON_SRCS}
     SRCS ${FLINTJVM_SRCS}

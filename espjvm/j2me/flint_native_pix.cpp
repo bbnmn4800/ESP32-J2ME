@@ -2,6 +2,7 @@
 #include "flint_array_object.h"
 #include <stdlib.h>
 #include <string.h>
+#include "flint_vmstats.h"
 
 /* ARGB8888 -> Flint BGR-packed big-endian RGB565 (+ 4-bit alpha plane). */
 jvoid NativePix_Pack(FNIEnv *env, jobject srcObj, jint off, jint scan, jint w, jint h, jobject dstObj, jbool alpha)
@@ -190,6 +191,7 @@ jvoid NativePix_Blit(FNIEnv *env, jobject dstObj, jint dstW, jint dstH, jint cx,
     (void)env;
     if (!dstObj || !srcObj) return;
     if ((uint32_t)(dstW * dstH * 2) > ((jbyteArray)dstObj)->getLength()) return;
+    VS_BEGIN(bl);
     uint32_t srcNeed = (uint32_t)(srcW * srcH * 2) + (alpha ? (uint32_t)(srcW * srcH + 1) / 2 : 0);
     if (srcNeed > ((jbyteArray)srcObj)->getLength()) return;
     /* source rect within the image */
@@ -202,7 +204,9 @@ jvoid NativePix_Blit(FNIEnv *env, jobject dstObj, jint dstW, jint dstH, jint cx,
     if (!make_clip(&c, dstW, dstH, cx, cy, cw, ch)) return;
     int x0 = dx < c.x0 ? c.x0 : dx, y0 = dy < c.y0 ? c.y0 : dy;
     int x1 = dx + sw > c.x1 ? c.x1 : dx + sw, y1 = dy + sh > c.y1 ? c.y1 : dy + sh;
-    if (x0 >= x1 || y0 >= y1) return;
+    if (x0 >= x1 || y0 >= y1) { VS_END(VS_BLIT, bl); return; }
+    VS_INC(VS_BLIT_PX, (uint32_t)((x1 - x0) * (y1 - y0)));
+    if (alpha) VS_INC(VS_BLIT_ALPHA, 1);
     const uint8_t *src = (const uint8_t *)((jbyteArray)srcObj)->getData();
     const uint8_t *ap = alpha ? src + srcW * srcH * 2 : NULL;
     uint8_t *dst = (uint8_t *)((jbyteArray)dstObj)->getData();
@@ -211,18 +215,40 @@ jvoid NativePix_Blit(FNIEnv *env, jobject dstObj, jint dstW, jint dstH, jint cx,
         uint32_t si = (uint32_t)((sy + y - dy) * srcW + sx + x0 - dx);
         uint8_t *d = dst + 2 * (y * dstW + x0);
         const uint8_t *s = src + 2 * si;
-        if (!ap) { memcpy(d, s, (size_t)n * 2); continue; }
-        for (int i = 0; i < n; i++, si++, d += 2, s += 2) {
-            uint32_t a = (ap[si >> 1] >> ((si & 1) * 4)) & 0x0F;
-            if (a == 0) continue;
-            if (a == 15) { d[0] = s[0]; d[1] = s[1]; continue; }
-            uint32_t fg = ((uint32_t)s[0] << 8) | s[1], bg = ((uint32_t)d[0] << 8) | d[1];
-            fg = (fg | (fg << 16)) & 0x07E0F81F;
-            bg = (bg | (bg << 16)) & 0x07E0F81F;
-            bg += ((fg - bg) * a) >> 4;
-            bg &= 0x07E0F81F;
-            bg |= bg >> 16;
-            d[0] = (uint8_t)(bg >> 8); d[1] = (uint8_t)bg;
+        if (!ap) { memcpy(d, s, (size_t)n * 2); VS_INC(VS_PX_COPY, n); continue; }
+        /* Runs: copy opaque spans with memcpy, skip transparent ones (two pixels per alpha byte
+         * when aligned), blend only the partially transparent pixels. */
+        int i = 0;
+        while (i < n) {
+            uint32_t k = si + (uint32_t)i;
+            if (!(k & 1) && i + 1 < n) {
+                uint8_t ab = ap[k >> 1];
+                if (ab == 0x00) { i += 2; VS_INC(VS_PX_SKIP, 2); continue; }
+                if (ab == 0xFF) {
+                    int j = i + 2;
+                    while (j + 1 < n && ap[(si + (uint32_t)j) >> 1] == 0xFF) j += 2;
+                    if (j < n && ((ap[(si + (uint32_t)j) >> 1] & 0x0F) == 0x0F)) j++;
+                    memcpy(d + 2 * i, s + 2 * i, (size_t)(j - i) * 2);
+                    VS_INC(VS_PX_RUN, j - i);
+                    i = j;
+                    continue;
+                }
+            }
+            uint32_t a = (ap[k >> 1] >> ((k & 1) * 4)) & 0x0F;
+            if (a == 15) { d[2 * i] = s[2 * i]; d[2 * i + 1] = s[2 * i + 1]; VS_INC(VS_PX_ONE, 1); }
+            else if (!a) VS_INC(VS_PX_SKIP, 1);
+            else {
+                VS_INC(VS_PX_BLEND, 1);
+                uint32_t fg = ((uint32_t)s[2 * i] << 8) | s[2 * i + 1], bg = ((uint32_t)d[2 * i] << 8) | d[2 * i + 1];
+                fg = (fg | (fg << 16)) & 0x07E0F81F;
+                bg = (bg | (bg << 16)) & 0x07E0F81F;
+                bg += ((fg - bg) * a) >> 4;
+                bg &= 0x07E0F81F;
+                bg |= bg >> 16;
+                d[2 * i] = (uint8_t)(bg >> 8); d[2 * i + 1] = (uint8_t)bg;
+            }
+            i++;
         }
     }
+    VS_END(VS_BLIT, bl);
 }

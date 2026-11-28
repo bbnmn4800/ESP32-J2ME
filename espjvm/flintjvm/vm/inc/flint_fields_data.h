@@ -23,6 +23,7 @@ private:
     void operator=(const FieldValue &) = delete;
 
     friend class FieldsData;
+    friend class FExec;
 };
 
 class FieldsData {
@@ -52,6 +53,8 @@ private:
     void operator=(const FieldsData &) = delete;
 
     friend class Flint;
+    friend class ClassLoader;
+    friend class FExec;
 };
 
 #endif /* __FLINT_FIELDS_DATA_H */

@@ -11,16 +11,109 @@
 #include "esp_rom_sys.h"
 #include <string.h>
 
-void *FlintAPI::System::malloc(uint32_t size) {
-    return ::malloc(size);
+/* ------------------------------------------------------------------------------------------ */
+/* VM allocator. The JVM allocates huge numbers of tiny blocks (every Java object is a header +
+ * field array, every String a char[] ...). ESP-IDF's general heap costs ~5 us per malloc/free
+ * on this chip, which made `new` ~25 us. Blocks up to POOL_MAX come from per-size-class free
+ * lists carved out of big slabs (O(1) pop/push under a short spinlock); larger ones go to the
+ * system heap. Every block carries an 8-byte header (size class), keeping 8-byte alignment.
+ * Pool memory is recycled by class and never returned to the system heap. */
+#define POOL_MAX     2048u
+#define POOL_HDR     8u
+#define POOL_LARGE   0xFFFFu
+#define POOL_MAGIC   0xB10Cu
+#define POOL_SLAB    (16u * 1024u)
+
+typedef struct { uint16_t cls; uint16_t magic; uint32_t info; } PoolHdr;   /* info: large -> offset to raw */
+
+static const uint16_t poolSize[] = {    /* block sizes INCLUDING the header */
+    16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512,
+    640, 768, 896, 1024, 1280, 1536, 1792, 2048,
+};
+#define POOL_NCLS (sizeof(poolSize) / sizeof(poolSize[0]))
+static uint8_t poolClassOf[POOL_MAX / 8 + 1];       /* (total + 7) / 8 -> class */
+static void *poolFree[POOL_NCLS];
+static portMUX_TYPE poolMux = portMUX_INITIALIZER_UNLOCKED;
+static bool poolReady;
+
+static void poolInit(void) {
+    uint32_t c = 0;
+    for(uint32_t i = 0; i <= POOL_MAX / 8; i++) {
+        while(poolSize[c] < i * 8) c++;
+        poolClassOf[i] = (uint8_t)c;
+    }
+    poolReady = true;
 }
 
-void *FlintAPI::System::realloc(void *p, uint32_t size) {
-    return ::realloc(p, size);
+static bool poolRefill(uint32_t c) {
+    uint32_t bs = poolSize[c];
+    uint32_t n = POOL_SLAB / bs;
+    if(n < 8) n = 8;
+    uint8_t *raw = (uint8_t *)::malloc(n * bs + 8);
+    if(raw == NULL) return false;
+    uint8_t *p = (uint8_t *)(((uintptr_t)raw + 7) & ~(uintptr_t)7);
+    /* chain the new blocks, then splice the chain onto the free list in one go */
+    for(uint32_t i = 0; i + 1 < n; i++) *(void **)(p + i * bs) = p + (i + 1) * bs;
+    portENTER_CRITICAL(&poolMux);
+    *(void **)(p + (n - 1) * bs) = poolFree[c];
+    poolFree[c] = p;
+    portEXIT_CRITICAL(&poolMux);
+    return true;
+}
+
+void *FlintAPI::System::malloc(uint32_t size) {
+    if(!poolReady) poolInit();
+    uint32_t total = size + POOL_HDR;
+    if(total > POOL_MAX) {
+        /* large: [raw .. pad][offset to raw:4][PoolHdr:8][data], info = requested size */
+        uint8_t *raw = (uint8_t *)::malloc(total + 16);
+        if(raw == NULL) return NULL;
+        uint8_t *p = (uint8_t *)(((uintptr_t)raw + POOL_HDR + 4 + 7) & ~(uintptr_t)7);
+        PoolHdr *h = (PoolHdr *)(p - POOL_HDR);
+        h->cls = POOL_LARGE; h->magic = POOL_MAGIC; h->info = size;
+        *(uint32_t *)(p - POOL_HDR - 4) = (uint32_t)(p - raw);
+        return p;
+    }
+    uint32_t c = poolClassOf[(total + 7) >> 3];
+    for(int tries = 0; tries < 2; tries++) {
+        portENTER_CRITICAL(&poolMux);
+        void *blk = poolFree[c];
+        if(blk != NULL) poolFree[c] = *(void **)blk;
+        portEXIT_CRITICAL(&poolMux);
+        if(blk != NULL) {
+            PoolHdr *h = (PoolHdr *)blk;
+            h->cls = (uint16_t)c; h->magic = POOL_MAGIC; h->info = size;
+            return (uint8_t *)blk + POOL_HDR;
+        }
+        if(!poolRefill(c)) return NULL;
+    }
+    return NULL;
 }
 
 void FlintAPI::System::free(void *p) {
-    ::free(p);
+    if(p == NULL) return;
+    PoolHdr *h = (PoolHdr *)((uint8_t *)p - POOL_HDR);
+    if(h->magic != POOL_MAGIC) return;              /* not ours / double free: leak rather than corrupt */
+    h->magic = 0;
+    if(h->cls == POOL_LARGE) { ::free((uint8_t *)p - *(uint32_t *)((uint8_t *)p - POOL_HDR - 4)); return; }
+    uint32_t c = h->cls;
+    portENTER_CRITICAL(&poolMux);
+    *(void **)h = poolFree[c];
+    poolFree[c] = h;
+    portEXIT_CRITICAL(&poolMux);
+}
+
+void *FlintAPI::System::realloc(void *p, uint32_t size) {
+    if(p == NULL) return FlintAPI::System::malloc(size);
+    PoolHdr *h = (PoolHdr *)((uint8_t *)p - POOL_HDR);
+    uint32_t old = h->info;                          /* requested size, pool or large */
+    uint32_t cap = (h->cls == POOL_LARGE) ? old : poolSize[h->cls] - POOL_HDR;
+    if(size <= cap) { if(h->cls != POOL_LARGE) h->info = size; return p; }
+    void *n = FlintAPI::System::malloc(size);
+    if(n == NULL) return NULL;
+    memcpy(n, p, old < size ? old : size);
+    FlintAPI::System::free(p);
+    return n;
 }
 
 void FlintAPI::System::consoleWrite(uint8_t *utf8, uint32_t length) {

@@ -262,13 +262,18 @@ static inline uint16_t px_to_native(const uint8_t *p) {
     return v;
 }
 
-void lcd_present(const uint8_t *fb, uint32_t len)
-{
-    if (!s_inited || fb == NULL) return;
-    if (len < (uint32_t)LCD_W * GAME_H * 2) return;
+/* Present is pipelined: the game thread only copies its finished frame into a staging
+ * buffer and returns; a present task on the other core waits for the panel's refresh, scales
+ * 2x into the back framebuffer and swaps. That takes the vsync wait (up to one 16.7 ms refresh)
+ * and the scaling off the game thread, which then works on the next frame in parallel. */
+static uint8_t          *s_stage       = NULL;      /* LCD_W x GAME_H BGR565 BE, copy of the game frame */
+static SemaphoreHandle_t s_stage_ready = NULL;      /* game -> present task */
+static SemaphoreHandle_t s_stage_free  = NULL;      /* present task -> game */
 
+static void present_frame(const uint8_t *fb)
+{
     /* Don't draw into the buffer we just handed over until the DPI has switched away from it
-     * (one refresh-done after the swap). Bounded so a missed IRQ can't hang the game thread. */
+     * (one refresh-done after the swap). Bounded so a missed IRQ can't hang the pipeline. */
     if (s_swap_pending) {
         xSemaphoreTake(s_vsync, pdMS_TO_TICKS(50));
         s_swap_pending = false;
@@ -297,4 +302,41 @@ void lcd_present(const uint8_t *fb, uint32_t len)
     esp_lcd_panel_draw_bitmap(s_panel, 0, 0, LCD_PANEL_W, y_end, back);
     s_swap_pending = true;
     s_back ^= 1;
+}
+
+static void present_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_stage_ready, portMAX_DELAY);
+        present_frame(s_stage);
+        xSemaphoreGive(s_stage_free);
+    }
+}
+
+void lcd_present(const uint8_t *fb, uint32_t len)
+{
+    if (!s_inited || fb == NULL) return;
+    if (len < (uint32_t)LCD_W * GAME_H * 2) return;
+
+    if (s_stage == NULL) {
+        size_t n = (size_t)LCD_W * GAME_H * 2;
+        /* PSRAM: the copy in and the scaling out are sequential streams (cheap through the
+         * cache); internal RAM is better spent on the randomly-accessed Java screen buffer. */
+        s_stage = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+        if (s_stage == NULL) s_stage = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s_stage_ready = xSemaphoreCreateBinary();
+        s_stage_free = xSemaphoreCreateBinary();
+        if (s_stage == NULL || s_stage_ready == NULL || s_stage_free == NULL ||
+            xTaskCreatePinnedToCore(present_task, "lcd_present", 4096, NULL, 4, NULL, 1) != pdPASS) {
+            if (s_stage) { heap_caps_free(s_stage); s_stage = NULL; }
+            present_frame(fb);                       /* fall back to presenting synchronously */
+            return;
+        }
+        xSemaphoreGive(s_stage_free);
+    }
+
+    xSemaphoreTake(s_stage_free, portMAX_DELAY);     /* previous frame fully handed to the DPI */
+    memcpy(s_stage, fb, (size_t)LCD_W * GAME_H * 2);
+    xSemaphoreGive(s_stage_ready);
 }

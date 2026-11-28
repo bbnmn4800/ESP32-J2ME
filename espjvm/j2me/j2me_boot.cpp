@@ -8,12 +8,16 @@
  */
 #include "j2me_boot.h"
 #include "j2me_jar.h"
+#include "j2me_console.h"
+#include "flint_vmstats.h"
 #include "flint_native_sys.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs.h"
 #include "flint.h"
 #include "flint_array_object.h"
@@ -36,6 +40,7 @@ static char s_sdRoot[8];                                 /* "1:/" when a card is
 static char s_gameJar[FILE_NAME_BUFF_SIZE];
 static char s_program[FILE_NAME_BUFF_SIZE];
 static char s_msg[160];
+static Flint *s_flint;
 
 static void log(const char *s) { FlintAPI::System::consoleWrite((uint8_t *)s, (uint32_t)strlen(s)); }
 
@@ -137,8 +142,20 @@ static bool nvs_take(char *out, size_t cap)
     return ok && out[0];
 }
 
+void j2me_boot_request(const char *what)
+{
+    nvs_put(what);
+    log("[j2me] restarting into "); log(what ? what : "launcher"); log("\n");
+    vTaskDelay(pdMS_TO_TICKS(50));                   /* let the log line out */
+    esp_restart();
+}
+
+Flint *j2me_boot_flint(void) { return s_flint; }
+const char *j2me_boot_sd_root(void) { return s_sdRoot; }
+
 void j2me_boot_select(Flint *flint, bool afterPanic)
 {
+    s_flint = flint;
     int pdrv = -1;
     if (board_sd_mount(&pdrv) && pdrv >= 0 && pdrv <= 9) {
         s_sdRoot[0] = (char)('0' + pdrv); s_sdRoot[1] = ':'; s_sdRoot[2] = '/'; s_sdRoot[3] = 0;
@@ -155,6 +172,13 @@ void j2me_boot_select(Flint *flint, bool afterPanic)
         haveReq = false;
     }
 
+    if (haveReq && strcmp(req, "bench") == 0) {
+        cat(s_program, sizeof s_program, LAUNCHER_JAR);
+        flint->setProgram(s_program);
+        flint->setMainClass("j2me/Bench");
+        log("[j2me] starting JVM benchmark\n");
+        return;
+    }
     if (haveReq && strcmp(req, "builtin") == 0) {
         if (finfo(BUILTIN_APP, NULL) == FILE_RESULT_OK) {
             cat(s_program, sizeof s_program, BUILTIN_APP);
@@ -248,6 +272,20 @@ jvoid NativeSys_ExitToMenu(FNIEnv *env)
     nvs_put(NULL);
     log("[j2me] exit to menu\n");
     esp_restart();
+}
+
+jvoid NativeSys_Vmstat(FNIEnv *env, jstring label)
+{
+    (void)env;
+    char l[64];
+    if (!jstr(label, l, sizeof l)) l[0] = 0;
+    vmstats_print(l);
+}
+
+jint NativeSys_ProfLevel(FNIEnv *env)
+{
+    (void)env;
+    return j2me_console_prof_level();
 }
 
 jvoid NativeSys_DumpThreads(FNIEnv *env)

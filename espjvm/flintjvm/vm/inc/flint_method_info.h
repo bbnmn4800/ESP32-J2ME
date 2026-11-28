@@ -32,6 +32,7 @@ private:
 
     friend class MethodInfo;
     friend class ClassLoader;
+    friend class FExec;
 };
 
 typedef enum : uint16_t {
@@ -82,6 +83,7 @@ private:
     void operator=(const MethodInfo &) = delete;
 
     friend class ClassLoader;
+    friend class FExec;
 };
 
 #endif /* __FLINT_METHOD_INFO_H */

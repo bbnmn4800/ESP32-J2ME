@@ -19,7 +19,7 @@ bool ConstNameAndType::operator!=(ConstNameAndType &another) const {
 }
 
 ConstField::ConstField(const char *className, ConstNameAndType *nameAndType) :
-className(className), loader(NULL), nameAndType(nameAndType), fieldIndex(0) {
+className(className), loader(NULL), nameAndType(nameAndType), staticValue(NULL), fieldIndex(0) {
 
 }
 
@@ -28,6 +28,3 @@ className(className), nameAndType(nameAndType), methodInfo(NULL) {
     argc = GetArgSlotCount(nameAndType->desc);
 }
 
-uint8_t ConstMethod::getArgc(void) const {
-    return argc;
-}

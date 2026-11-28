@@ -7,6 +7,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "flint_system_api.h"
 #include "esp_debugger.h"
+#include "j2me_console.h"
 
 EspDbg *EspDbg::espDbgInstance = NULL;
 
@@ -55,6 +56,12 @@ void EspDbg::receiveTask(void) {
             if(rxDataLengthReceived == 0) {
                 if(rxData[0] == 0)
                     rxDataLengthReceived += rxSize;
+                else {
+                    /* Not a debugger packet: J2ME console text ("!launch ...", "!tap 5" ...) */
+                    j2me_console_feed(rxData, rxSize);
+                    startTick = xTaskGetTickCount();
+                    continue;
+                }
             }
             else
                 rxDataLengthReceived += rxSize;

@@ -185,6 +185,16 @@ jobject NativePng_Decode(FNIEnv *env, jobject inObj, jint off, jint len, jobject
     }
     free(img);
 
+    /* An alpha channel that is opaque everywhere (common in exported PNGs) is dropped: plain
+     * RGB565 images blit with a straight row copy instead of per-pixel alpha tests. */
+    if(hasAlpha) {
+        bool allOpaque = true;
+        size_t full = ((size_t)W * H) >> 1;
+        for(size_t i = 0; i < full && allOpaque; i++) if(ap[i] != 0xFF) allOpaque = false;
+        if(allOpaque && (((size_t)W * H) & 1) && (ap[full] & 0x0F) != 0x0F) allOpaque = false;
+        if(allOpaque) hasAlpha = false;
+    }
+
     int32_t *whp = ((jintArray)whObj)->getData();
     whp[0] = W; whp[1] = H; whp[2] = hasAlpha ? 3 : 2;
     return out;

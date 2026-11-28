@@ -215,5 +215,6 @@ FieldValue *FieldsData::getFieldByIndex(uint32_t index) const {
 }
 
 void FieldsData::destroy(Flint *flint) {
-    if(fields) flint->free(fields);
+    /* Objects made by Flint::newObject keep their fields inline, right after this header. */
+    if(fields && fields != (FieldValue *)(this + 1)) flint->free(fields);
 }

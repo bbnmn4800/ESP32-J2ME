@@ -234,6 +234,26 @@ typedef enum : uint8_t {
     OP_BREAKPOINT = 0xCA,
 
     OP_BREAKPOINT_DUMMY = 0xCB,
+
+    /* Quickened field access (private to this VM): the first successful getfield/putfield/
+     * getstatic/putstatic rewrites its opcode byte to one of these. The constant-pool operand is
+     * unchanged; the handler reads the resolved slot / static value pointer cached in ConstField. */
+    OP_GETFIELD_Q32 = 0xCC,
+    OP_GETFIELD_QA = 0xCD,
+    OP_GETFIELD_Q64 = 0xCE,
+    OP_PUTFIELD_Q32 = 0xCF,
+    OP_PUTFIELD_QB = 0xD0,
+    OP_PUTFIELD_QC = 0xD1,
+    OP_PUTFIELD_QS = 0xD2,
+    OP_PUTFIELD_Q64 = 0xD3,
+    OP_GETSTATIC_Q32 = 0xD4,
+    OP_GETSTATIC_QA = 0xD5,
+    OP_GETSTATIC_Q64 = 0xD6,
+    OP_PUTSTATIC_Q32 = 0xD7,
+    OP_PUTSTATIC_QB = 0xD8,
+    OP_PUTSTATIC_QC = 0xD9,
+    OP_PUTSTATIC_QS = 0xDA,
+    OP_PUTSTATIC_Q64 = 0xDB,
     OP_UNKNOW = 0xFE,
     OP_EXIT = 0xFF,
 } FlintOpCode;

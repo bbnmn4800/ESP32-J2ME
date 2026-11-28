@@ -9,6 +9,7 @@
 #include "flint_system_api.h"
 #include "flint_fields_data.h"
 #include "flint_zip_file_reader.h"
+#include "flint_vmstats.h"
 
 alignas(4) static const char outOfMemoryErrorTypeName[] = "java/lang/OutOfMemoryError";
 
@@ -88,7 +89,9 @@ bool Flint::isHeapPointer(void *p) {
 void *Flint::malloc(FExec *ctx, uint32_t size) {
     if(++objectCountToGc >= OBJECT_COUNT_TO_GC)
         gc();
+    VS_BEGIN(m);
     void *p = FlintAPI::System::malloc(size);
+    VS_END(VS_MALLOC, m);
     if(p == NULL) {
         gc();
         p = FlintAPI::System::malloc(size);
@@ -130,7 +133,9 @@ void *Flint::realloc(FExec *ctx, void *p, uint32_t size) {
 }
 
 void Flint::free(void *p) {
-    ::free(p);
+    VS_BEGIN(f);
+    FlintAPI::System::free(p);      /* must pair with FlintAPI::System::malloc (pooled allocator) */
+    VS_END(VS_FREE, f);
     heapCount--;
 }
 
@@ -471,16 +476,31 @@ void Flint::freeExecution(FExec *exec) {
 
 JObject *Flint::newObject(FExec *ctx, JClass *type) {
     if(type == NULL) return NULL;
-    JObject *newObj = (JObject *)Flint::malloc(ctx, sizeof(JObject) + sizeof(FieldsData));
+    VS_BEGIN(no);
+    ClassLoader *ld = type->getClassLoader();
+    VS_BEGIN(fi);
+    if(!ld->prepareInstanceLayout(ctx)) return NULL;
+    VS_END(VS_INITFIELDS, fi);
+    /* one block: JObject header + FieldsData + the fields themselves (copied from the
+     * per-class template), instead of two mallocs and a superclass walk per `new` */
+    uint32_t n = ld->instCount;
+    JObject *newObj = (JObject *)Flint::malloc(ctx, sizeof(JObject) + sizeof(FieldsData) + n * sizeof(FieldValue));
     if(newObj == NULL) return NULL;
     new (newObj)JObject(sizeof(FieldsData), type);
-
-    if(newObj->initFields(this, ctx, type->getClassLoader()) == false) { Flint::free(newObj); return NULL; }
+    FieldsData *fd = (FieldsData *)newObj->data;
+    new (fd)FieldsData();
+    fd->count = n;
+    fd->objCount = ld->instObjCount;
+    if(n) {
+        fd->fields = (FieldValue *)(fd + 1);
+        memcpy((void *)fd->fields, ld->instTemplate, n * sizeof(FieldValue));
+    }
 
     lock();
     objs.add(newObj);
     unlock();
 
+    VS_END(VS_NEWOBJ, no);
     return newObj;
 }
 
@@ -492,6 +512,7 @@ JObject *Flint::newArray(FExec *ctx, JClass *type, uint32_t count) {
             ctx->throwNew(Flint::findClass(ctx, "java/lang/IllegalArgumentException"));
         return NULL;
     }
+    VS_BEGIN(na);
     JObject *newObj = (JObject *)Flint::malloc(ctx, sizeof(JObject) + compSz * count);
     if(newObj == NULL) return NULL;
     new (newObj)JObject(compSz * count, type);
@@ -500,6 +521,7 @@ JObject *Flint::newArray(FExec *ctx, JClass *type, uint32_t count) {
     objs.add(newObj);
     unlock();
 
+    VS_END(VS_NEWARR, na);
     return newObj;
 }
 
@@ -642,6 +664,7 @@ JClass *Flint::newClassOfClass(FExec *ctx) {
 }
 
 ClassLoader *Flint::findLoader(FExec *ctx, const char *clsName, uint16_t length) {
+    VS_INC(VS_FINDLOADER, 1);
     lock();
     ClassLoader *loader = loaders.find(clsName, length);
     if(loader == NULL) {
@@ -666,6 +689,7 @@ ClassLoader *Flint::findLoader(FExec *ctx, const char *clsName, uint16_t length)
 }
 
 JClass *Flint::findClass(FExec *ctx, const char *clsName, uint16_t length, bool verify) {
+    VS_INC(VS_FINDCLASS, 1);
     lock();
 
     JClassDictNode *clsNode = classes.find(clsName, length);
@@ -767,6 +791,7 @@ JClass *Flint::getClassOfClass(FExec *ctx) {
 
 MethodInfo *Flint::findMethod(FExec *ctx, JClass *cls, ConstNameAndType *nameAndType) {
     if(cls == NULL) return NULL;
+    VS_INC(VS_FINDMETHOD, 1);
     ClassLoader *loader = cls->getClassLoader();
     while(loader != NULL) {
         MethodInfo *mtInfo = loader->getMethodInfo(ctx, nameAndType);
@@ -928,6 +953,7 @@ bool Flint::isObject(void *p) {
 }
 
 void Flint::gc(void) {
+    VS_BEGIN(gc);
     lock();
     objectCountToGc = 0;
     globalObjs.forEach([this](JObject *obj) {
@@ -953,6 +979,14 @@ void Flint::gc(void) {
             markObjectRecursion(exec->excp);
         int32_t startSp = exec->startSp;
         int32_t endSp = (exec->sp > exec->peakSp) ? exec->sp : exec->peakSp;
+        /* The interpreter keeps the top-of-stack in a register and only stores exec->sp at
+         * call boundaries, so scan the top frame's whole extent (locals + max operand stack).
+         * Stale slots above the real top can only keep garbage alive a little longer. */
+        if(exec->method != NULL && !(exec->method->accessFlag & (METHOD_NATIVE | METHOD_UNLOADED)) && startSp >= 3) {
+            int32_t frameEnd = startSp + (int32_t)exec->method->getMaxLocals() + (int32_t)exec->method->getMaxStack();
+            if(frameEnd > endSp) endSp = frameEnd;
+        }
+        if(endSp >= (int32_t)exec->stackLength) endSp = (int32_t)exec->stackLength - 1;
         while(startSp >= 3) {
             for(int32_t i = startSp; i <= endSp; i++) {
                 JObject *obj = (JObject *)exec->stack[i];
@@ -968,10 +1002,11 @@ void Flint::gc(void) {
     objs.forEach([this](JObject *obj) {
         uint8_t prot = obj->getProtected();
         /* Free object if it is not marked */
-        if(prot == 0) freeObject(obj);
+        if(prot == 0) { freeObject(obj); VS_INC(VS_GC_FREED, 1); }
         else if(!(prot & 0x02)) obj->clearProtected();
     });
     unlock();
+    VS_END(VS_GC, gc);
 }
 
 typedef struct {

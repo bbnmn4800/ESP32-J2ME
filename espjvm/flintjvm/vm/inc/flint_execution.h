@@ -29,6 +29,19 @@ private:
     JThread *ownerThread;
     JThrowable *excp;
     JObject *currentWaiting;
+    /* Per-thread inline cache for invokevirtual / invokeinterface: (receiver class, call-site
+     * name-and-type) -> resolved method. Per thread, so no locking. */
+    struct ICEntry { JClass *cls; const void *key; MethodInfo *method; };
+    static constexpr uint32_t IC_SIZE = 256;
+    ICEntry *icache;          /* allocated on first use: kept out of line so the Java stack below
+                               * stays within the +-2 KiB load/store offset range of `this` */
+    JClass *primArrayCls[8];  /* newarray: [Z [C [F [D [B [S [I [J, resolved once */
+    struct ArrEntry { JClass *comp; JClass *arr; };
+    ArrEntry arrCache[16];    /* anewarray: component class -> array class */
+    MethodInfo *icLookup(JClass *cls, const void *key, ConstNameAndType *nameAndType);
+    MethodInfo *icPeek(JClass *cls, const void *key) const;     /* cached entry or NULL, no lookup */
+    bool fastCall(MethodInfo *mi, uint32_t argc, uint32_t retPc);  /* inline frame push (interpreter) */
+    void fastReturn(void);                                         /* inline frame pop (interpreter) */
     int32_t stack[];
 
     void stackPushInt32(int32_t value);

@@ -2,6 +2,7 @@
 #include "touch.h"
 #include "lcd.h"
 #include "flint_system_api.h"
+#include "j2me_console.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
@@ -50,7 +51,8 @@ jvoid NativeTouch_Boost(FNIEnv *env) {
  * so we can confirm the Java input thread (Main$1) is actually polling and receiving keys: if
  * [TOUCH ...] appears (task) but [deliver ...] does not, the Java thread is starved. */
 jint NativeTouch_Poll(FNIEnv *env) {
-    int k = touch_poll_key();
+    int k = j2me_console_key();            /* key injected from the serial console (!tap ...) */
+    if (k == -1) k = touch_poll_key();
     static int prevk = -1;
     if (k != prevk) {
         char b[28]; int p = 0;

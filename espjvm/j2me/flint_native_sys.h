@@ -15,6 +15,8 @@ jstring NativeSys_Prepare(FNIEnv *env, jstring jar);
 jvoid   NativeSys_Launch(FNIEnv *env, jstring jar);
 jvoid   NativeSys_ExitToMenu(FNIEnv *env);
 jvoid   NativeSys_DumpThreads(FNIEnv *env);
+jint    NativeSys_ProfLevel(FNIEnv *env);
+jvoid   NativeSys_Vmstat(FNIEnv *env, jstring label);
 
 /* java.lang.Class.readResource0 — registered in flint_native_class.h's classMethods */
 jobject NativeClass_ReadResource0(FNIEnv *env, jstring name);
@@ -35,6 +37,8 @@ inline constexpr NativeMethod sysMethods[] = {
     NATIVE_METHOD("launch",       "(Ljava/lang/String;)V",                     NativeSys_Launch),
     NATIVE_METHOD("exitToMenu",   "()V",                                       NativeSys_ExitToMenu),
     NATIVE_METHOD("dumpThreads",  "()V",                                       NativeSys_DumpThreads),
+    NATIVE_METHOD("profLevel",    "()I",                                       NativeSys_ProfLevel),
+    NATIVE_METHOD("vmstat",       "(Ljava/lang/String;)V",                     NativeSys_Vmstat),
 };
 
 #endif /* __FLINT_NATIVE_SYS_H */

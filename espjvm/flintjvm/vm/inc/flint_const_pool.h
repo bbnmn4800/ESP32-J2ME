@@ -56,7 +56,9 @@ public:
     const char * const className;
     class ClassLoader *loader;
     ConstNameAndType *nameAndType;
+    class FieldValue *staticValue;    /* resolved static field storage (quickened getstatic/putstatic) */
     bool isResolved(void) const { return fieldIndex != 0; }   /* slot index already cached */
+    uint32_t slot(void) const { return fieldIndex & 0x7FFFFFFF; }
 private:
     uint32_t fieldIndex;
 private:
@@ -76,7 +78,7 @@ private:
     class MethodInfo *methodInfo;
     uint8_t argc;
 public:
-    uint8_t getArgc(void) const;
+    uint8_t getArgc(void) const { return argc; }
 private:
     ConstMethod(const char *className, ConstNameAndType *nameAndType);
     ConstMethod(const ConstMethod &) = delete;

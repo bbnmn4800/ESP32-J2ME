@@ -3,7 +3,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/../../FlintJVM.cmake)
 
 # esp_lcd_touch + esp_lcd_touch_gt911 are MANAGED components (idf_component.yml), auto-required.
 # No esp_wifi: the P4 has no radio (Wi-Fi would go through the ESP32-C6 over ESP-Hosted).
-set(priv_requires fatfs console esp_adc esp_timer nvs_flash driver esp_lcd esp_driver_i2c esp_driver_gpio esp_driver_i2s esp_driver_sdmmc sdmmc esp_hw_support)
+set(priv_requires fatfs console esp_adc esp_timer nvs_flash driver esp_lcd esp_driver_i2c esp_driver_gpio esp_driver_i2s esp_driver_sdmmc sdmmc esp_driver_usb_serial_jtag esp_hw_support)
 
 if(CONFIG_EXAMPLE_STORAGE_MEDIA_SPIFLASH)
     list(APPEND priv_requires wear_levelling esp_partition)
@@ -25,6 +25,7 @@ idf_component_register(
     SRCS "../../../espjvm/j2me/j2me_jar.cpp"
     SRCS "../../../espjvm/j2me/j2me_boot.cpp"
     SRCS "../../../espjvm/j2me/flint_native_pix.cpp"
+    SRCS "../../../espjvm/j2me/j2me_console.cpp"
 
     SRCS ${COMMON_SRCS}
     SRCS ${FLINTJVM_SRCS}

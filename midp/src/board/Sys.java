@@ -21,6 +21,10 @@ public final class Sys {
     public static native void exitToMenu();
     /** Diagnostics: print every Java thread's call stack to the console. */
     public static native void dumpThreads();
+    /** Profiler level set from the serial console (!prof): 0 off, 1 fps, 2 fps + breakdown. */
+    public static native int profLevel();
+    /** Print and reset the VM counters (allocation, GC, lookups...) with a label. */
+    public static native void vmstat(String label);
 
     /* ---- manifest of the running suite ---- */
     private static Hashtable<String, String> props;

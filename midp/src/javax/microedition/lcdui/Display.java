@@ -117,7 +117,8 @@ public class Display {
         if (screenBuf == null) return;
         long q0 = board.Prof.ON ? board.Prof.t() : 0;
         Lcd.present(screenBuf);
-        if (board.Prof.ON) { board.Prof.add(board.Prof.PRESENT, q0); board.Prof.frame(); }
+        if (board.Prof.ON) board.Prof.add(board.Prof.PRESENT, q0);
+        board.Prof.frame();
         lastFlush = System.currentTimeMillis();
         if ((flushCount++ % 300) == 0) System.out.println("flush #" + flushCount);
         board.Audio.pump();      // media events (END_OF_MEDIA) on the game thread, once per frame
@@ -139,7 +140,8 @@ public class Display {
         if (board.Prof.ON) board.Prof.add(board.Prof.PAINT, p0);
         long q0 = board.Prof.ON ? board.Prof.t() : 0;
         Lcd.present(screenBuf);
-        if (board.Prof.ON) { board.Prof.add(board.Prof.PRESENT, q0); board.Prof.frame(); }
+        if (board.Prof.ON) board.Prof.add(board.Prof.PRESENT, q0);
+        board.Prof.frame();
         long t1 = System.currentTimeMillis();
         lastFrame = t1;
         if (t1 - t0 > 1000) System.out.println("[paint] slow paint: " + (t1 - t0) + " ms");
