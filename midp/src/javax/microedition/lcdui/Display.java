@@ -24,8 +24,63 @@ public class Display {
         sh = Lcd.height();
         screenBuf = new byte[sw * sh * 2];
         flint.drawing.Graphics fg = flint.drawing.Graphics.create(sw, sh, screenBuf);
-        screenGfx = new Graphics(fg, sw, sh);
+        screenGfx = new Graphics(fg, sw, sh, screenBuf);
         if (instance == null) instance = new Display();
+        startInputFallback();
+    }
+
+    /* ---- input: on-screen keypad (board.Touch) -> current Displayable ----
+     * Normally pumped by the game's own thread from repaint()/flushGraphics(). Games that only
+     * repaint in reaction to a key would never get one that way, so a low-key thread pumps too
+     * whenever the render path has been quiet for a while. A transition is delivered once. */
+    private static final Object INPUT = new Object();
+    private static int touchPrev = -1;
+    private static volatile long lastPump;
+
+    public static void pumpInput() {
+        lastPump = System.currentTimeMillis();
+        int cur = board.Touch.poll();
+        int prev;
+        synchronized (INPUT) {
+            if (cur == touchPrev) return;
+            prev = touchPrev;
+            touchPrev = cur;
+        }
+        Displayable d = instance == null ? null : instance.current;
+        if (d == null) return;
+        if (prev != -1) deliver(d, prev, false);
+        if (cur != -1) deliver(d, cur, true);
+    }
+
+    private static void deliver(Displayable d, int key, boolean down) {
+        /* soft keys run the screen's Commands unless it is a full-screen Canvas (Nokia rule) */
+        if ((key == -6 || key == -7) && !(d instanceof Canvas && ((Canvas) d).isFullScreen())
+                && d.softCommand(key == -6) != null) {
+            if (down) d.fireSoftKey(key == -6);
+            return;
+        }
+        if (d instanceof Canvas) {
+            Canvas c = (Canvas) d;
+            if (down) c.__keyPressed(key); else c.__keyReleased(key);
+        }
+    }
+
+    private static boolean inputThread;
+    private static void startInputFallback() {
+        if (inputThread) return;
+        inputThread = true;
+        Thread t = new Thread() {
+            public void run() {
+                while (true) {
+                    try { Thread.sleep(40); } catch (InterruptedException e) {}
+                    if (System.currentTimeMillis() - lastPump > 150) {
+                        try { pumpInput(); } catch (Throwable e) { e.printStackTrace(); }
+                    }
+                    checkStall();
+                }
+            }
+        };
+        t.start();
     }
 
     public static Display getDisplay(javax.microedition.midlet.MIDlet m) {
@@ -56,11 +111,16 @@ public class Display {
 
     /* ---- GameCanvas hooks: shared screen framebuffer + present ---- */
     private static long flushCount = 0;
+    private static volatile long lastFlush;
     public static Graphics gameGraphics() { return screenGfx; }
     public static void flush() {
         if (screenBuf == null) return;
+        long q0 = board.Prof.ON ? board.Prof.t() : 0;
         Lcd.present(screenBuf);
-        if ((flushCount++ % 30) == 0) System.out.println("flush #" + flushCount);
+        if (board.Prof.ON) { board.Prof.add(board.Prof.PRESENT, q0); board.Prof.frame(); }
+        lastFlush = System.currentTimeMillis();
+        if ((flushCount++ % 300) == 0) System.out.println("flush #" + flushCount);
+        board.Audio.pump();      // media events (END_OF_MEDIA) on the game thread, once per frame
     }
 
     /* ---- internal pump ---- */
@@ -69,12 +129,34 @@ public class Display {
     static Displayable currentShown() { return instance == null ? null : instance.current; }
 
     private static int paintCount = 0;
+    private static volatile long lastFrame = System.currentTimeMillis();
     static synchronized void requestPaint(Canvas c) {
         if (screenGfx == null || c == null) return;
+        long t0 = System.currentTimeMillis();
+        long p0 = board.Prof.ON ? board.Prof.t() : 0;
         screenGfx.reset();
         c.paint(screenGfx);
+        if (board.Prof.ON) board.Prof.add(board.Prof.PAINT, p0);
+        long q0 = board.Prof.ON ? board.Prof.t() : 0;
         Lcd.present(screenBuf);
-        if ((paintCount++ % 10) == 0)
+        if (board.Prof.ON) { board.Prof.add(board.Prof.PRESENT, q0); board.Prof.frame(); }
+        long t1 = System.currentTimeMillis();
+        lastFrame = t1;
+        if (t1 - t0 > 1000) System.out.println("[paint] slow paint: " + (t1 - t0) + " ms");
+        if ((paintCount++ % 100) == 0)
             System.out.println("paint #" + paintCount);
+    }
+
+    /* Watchdog (from the fallback input thread): report when the game stops presenting frames. */
+    private static long lastStallReport;
+    static void checkStall() {
+        long now = System.currentTimeMillis();
+        long last = Math.max(lastFrame, lastFlush);
+        if (now - last > 5000 && now - lastStallReport > 5000) {
+            lastStallReport = now;
+            System.out.println("[stall] no frame for " + ((now - last) / 1000) + " s; paints=" + paintCount
+                + " flushes=" + flushCount + " last resource=" + Class.lastResource);
+            if (now - last < 11000 || (now - last) % 30000 < 5000) board.Sys.dumpThreads();
+        }
     }
 }

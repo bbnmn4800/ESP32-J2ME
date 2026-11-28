@@ -21,6 +21,7 @@ public abstract class Canvas extends Displayable {
     public boolean hasPointerMotionEvents() { return false; }
     public boolean hasRepeatEvents() { return false; }
     public void setFullScreenMode(boolean mode) { fullScreen = mode; }
+    boolean isFullScreen() { return fullScreen; }
 
     /* keypad mapping (numeric keypad → game actions); refined when input lands */
     public int getGameAction(int keyCode) {
@@ -62,11 +63,18 @@ public abstract class Canvas extends Displayable {
 
     protected abstract void paint(Graphics g);
 
-    public final void repaint() { Display.requestPaint(this); }
-    public final void repaint(int x, int y, int w, int h) { Display.requestPaint(this); }
-    public final void serviceRepaints() { Display.requestPaint(this); }
+    /* Painting is synchronous; the game thread that repaints also gets its input and media
+     * events here (see Display.pumpInput / board.Audio.pump). */
+    public final void repaint() { Display.requestPaint(this); Display.pumpInput(); board.Audio.pump(); }
+    public final void repaint(int x, int y, int w, int h) { repaint(); }
+    /* repaint() already painted synchronously, so there is never a pending paint to service.
+     * (Painting again here ran games that do repaint()+serviceRepaints() per frame — and keep
+     * their logic in paint(), like Gameloft's GLLib — twice per frame.) */
+    public final void serviceRepaints() { Display.pumpInput(); board.Audio.pump(); }
 
-    /* dispatch helpers for the input layer (used later) */
-    public final void __keyPressed(int k)  { keyPressed(k); }
-    public final void __keyReleased(int k) { keyReleased(k); }
+    /* dispatch helpers for the input layer (Display.pumpInput) */
+    public final void __keyPressed(int k)  { __keyState(k, true); keyPressed(k); }
+    public final void __keyReleased(int k) { __keyState(k, false); keyReleased(k); }
+    /** GameCanvas keeps its getKeyStates() bitmask here, independent of the game's overrides. */
+    public void __keyState(int k, boolean down) {}
 }

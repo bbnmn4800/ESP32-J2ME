@@ -2,6 +2,7 @@
 #include "lcd.h"
 
 #include "esp_err.h"
+#include "esp_system.h"
 #include "esp_rom_sys.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
@@ -12,7 +13,7 @@
 #include "freertos/task.h"
 
 /* GT911 on the Guition JC4880P443C (guition-jc4880p4-bsp board_p4_pins.h, verified on hardware).
- * The bus is shared with the ES8311 audio codec (not driven yet). */
+ * The bus is shared with the ES8311 audio codec (audio_hw.c) — see board_i2c_bus(). */
 #define TOUCH_I2C_PORT   I2C_NUM_0
 #define PIN_TOUCH_SDA     7
 #define PIN_TOUCH_SCL     8
@@ -46,6 +47,7 @@ static void touch_task(void *arg)
 {
     touch_log("[touch task started]\n");
     int prevIdx = -1;
+    TickType_t pressedAt = 0;
     while (1) {
         int x = -1, y = -1, idx = -1;
         if (touch_get_point(&x, &y)) idx = lcd_keypad_hit(x, y);
@@ -54,16 +56,34 @@ static void touch_task(void *arg)
             lcd_keypad_set_active(idx);
             s_touch_key = (idx >= 0) ? lcd_keypad_key(idx) : -1;
             prevIdx = idx;
+            pressedAt = xTaskGetTickCount();
+        }
+        /* Hold the red soft key (BK) for 3 s: leave the game and restart into the launcher.
+         * Game saves are written through immediately (RecordStore), so nothing is lost. */
+        if (idx >= 0 && lcd_keypad_key(idx) == -7 && xTaskGetTickCount() - pressedAt > pdMS_TO_TICKS(3000)) {
+            touch_log("[touch] BK held 3 s -> back to the game menu\n");
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_restart();
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 
-bool touch_init(void)
+/* The one I2C bus of this board (GT911 touch + ES8311 codec). Created on first use by either
+ * driver; the i2c_master driver serialises transactions of different devices on the bus. */
+i2c_master_bus_handle_t board_i2c_bus(void)
 {
-    if (s_tp) return true;
-
-    i2c_master_bus_handle_t bus = NULL;
+    static i2c_master_bus_handle_t bus = NULL;
+    static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    static volatile bool creating = false;
+    taskENTER_CRITICAL(&mux);
+    bool mine = !bus && !creating;
+    if (mine) creating = true;
+    taskEXIT_CRITICAL(&mux);
+    if (!mine) {
+        while (!bus && creating) vTaskDelay(1);
+        return bus;
+    }
     const i2c_master_bus_config_t i2c_cfg = {
         .clk_source = I2C_CLK_SRC_DEFAULT,
         .i2c_port   = TOUCH_I2C_PORT,
@@ -72,7 +92,19 @@ bool touch_init(void)
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
-    if (i2c_new_master_bus(&i2c_cfg, &bus) != ESP_OK) { touch_log("[touch] i2c_new_master_bus FAIL\n"); return false; }
+    i2c_master_bus_handle_t b = NULL;
+    if (i2c_new_master_bus(&i2c_cfg, &b) != ESP_OK) b = NULL;
+    bus = b;
+    creating = false;
+    return bus;
+}
+
+bool touch_init(void)
+{
+    if (s_tp) return true;
+
+    i2c_master_bus_handle_t bus = board_i2c_bus();
+    if (!bus) { touch_log("[touch] i2c_new_master_bus FAIL\n"); return false; }
 
     /* Release the GT911 from reset so it answers on the bus before we probe it. */
     gpio_config_t rst = { .pin_bit_mask = 1ULL << PIN_TOUCH_RST, .mode = GPIO_MODE_OUTPUT };

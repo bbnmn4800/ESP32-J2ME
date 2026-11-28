@@ -12,10 +12,13 @@ jvoid NativeThread_Start0(FNIEnv *env, jthread thread) {
     if(exec == NULL) return;
     if(task == 0) task = thread;
 
-    ClassLoader *loader = task->type->getClassLoader();
-    jmethodId method = loader->getMethodInfo(((FExec *)env), (ConstNameAndType *)&runName);
+    /* run() may be inherited (e.g. an abstract Canvas base class implementing Runnable, very
+     * common in J2ME games): search the whole class hierarchy, not just the task's own class. */
+    jmethodId method = flint->findMethod((FExec *)env, task->type, (ConstNameAndType *)&runName);
     if(method == NULL) {
-        env->throwNew(env->findClass("java/lang/NoSuchMethodError"), "%s.%s", task->getTypeName(), "run()");
+        flint->freeExecution(exec);
+        if(!((FExec *)env)->hasException())
+            env->throwNew(env->findClass("java/lang/NoSuchMethodError"), "%s.%s", task->getTypeName(), "run()");
         return;
     }
 
@@ -56,7 +59,10 @@ jvoid NativeThread_Sleep0(FNIEnv *env, jlong millis) {
     while((int64_t)(FlintAPI::System::getTimeMillis() - startTime) < millis) {
         int64_t remaining = millis - (FlintAPI::System::getTimeMillis() - startTime);
         if(remaining > 1000) remaining = 1000;
-        else if(remaining < 0) return;
+        /* <= 0, not < 0: the clock can tick between the loop check and this line, and
+         * FlintAPI::Thread::wait(0) means "wait FOREVER" — a sleep(1) then never returned
+         * (froze Asphalt 4, whose frame loop sleeps 1 ms whenever a frame runs late). */
+        else if(remaining <= 0) return;
         if(env->hasTerminateRequest()) return;
         if(ownerThread->getInterrupt()) {
             env->throwNew(env->findClass("java/lang/InterruptedException"), "sleep interrupted");

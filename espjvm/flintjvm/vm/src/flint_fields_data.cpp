@@ -181,6 +181,23 @@ FieldValue *FieldsData::getField(ConstField *field) const {
     return &fields[field->fieldIndex & 0x7FFFFFFF];
 }
 
+/* Spec-correct variant: `declared` is the FieldInfo the reference resolves to (JVMS 5.4.3.2:
+ * the referenced class, then its superclasses). A subclass field that hides a superclass field
+ * with the same name and type must get its own slot; matching name+desc alone returned the
+ * superclass's slot (it comes first in the layout). Caches the index like getField(field). */
+FieldValue *FieldsData::getField(ConstField *field, const FieldInfo *declared) const {
+    if(field->fieldIndex == 0 && count) {
+        for(uint16_t i = 0; i < count; i++) {
+            if(fields[i].fieldInfo == declared) {
+                field->fieldIndex = i | 0x80000000;
+                break;
+            }
+        }
+        if(field->fieldIndex == 0) return getField(field);
+    }
+    return &fields[field->fieldIndex & 0x7FFFFFFF];
+}
+
 FieldValue *FieldsData::getField(const char *name) const {
     if(count > 0) {
         uint16_t hash = Hash(name);

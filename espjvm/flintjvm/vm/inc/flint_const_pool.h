@@ -56,6 +56,7 @@ public:
     const char * const className;
     class ClassLoader *loader;
     ConstNameAndType *nameAndType;
+    bool isResolved(void) const { return fieldIndex != 0; }   /* slot index already cached */
 private:
     uint32_t fieldIndex;
 private:

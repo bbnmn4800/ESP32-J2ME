@@ -13,27 +13,16 @@ public abstract class GameCanvas extends Canvas {
         GAME_A_PRESSED = 1 << 9, GAME_B_PRESSED = 1 << 10, GAME_C_PRESSED = 1 << 11, GAME_D_PRESSED = 1 << 12;
 
     private volatile int keyStates = 0;
-    private int touchPrev = -1;
 
     protected GameCanvas(boolean suppressKeyEvents) {}
 
     protected Graphics getGraphics() { return Display.gameGraphics(); }
 
-    /* Deliver on-screen-keypad input HERE, on the game's own thread, every frame the game
-     * flushes. Doing it on a separate thread needs that thread to out-prioritise the game's
-     * flat-out render loop, which instead starved/stalled the game. board.Touch.poll() returns
-     * the ASCII key under the finger (or -1); we turn changes into keyPressed/keyReleased on
-     * this canvas (virtual dispatch -> the game's own overrides). */
-    private void pumpTouch() {
-        int cur = board.Touch.poll();
-        if (cur == touchPrev) return;
-        if (touchPrev != -1) keyReleased(touchPrev);
-        if (cur != -1) keyPressed(cur);
-        touchPrev = cur;
-    }
-
-    public void flushGraphics() { pumpTouch(); Display.flush(); }
-    public void flushGraphics(int x, int y, int width, int height) { pumpTouch(); Display.flush(); }
+    /* Input is delivered HERE, on the game's own thread, every frame the game flushes
+     * (Display.pumpInput): a separate input thread would have to out-prioritise the game's
+     * flat-out render loop, which instead starved/stalled the game. */
+    public void flushGraphics() { Display.pumpInput(); Display.flush(); }
+    public void flushGraphics(int x, int y, int width, int height) { flushGraphics(); }
     public int getKeyStates() { return keyStates; }
 
     /* GameCanvas supplies a concrete paint(), so games that render actively via
@@ -42,9 +31,11 @@ public abstract class GameCanvas extends Canvas {
      * renderer it's a no-op — the run() loop owns the framebuffer. */
     public void paint(Graphics g) {}
 
-    /* Keep the polled bitmask in sync with delivered key events (injected or, later, touch). */
-    protected void keyPressed(int keyCode) { keyStates |= toState(keyCode); }
-    protected void keyReleased(int keyCode) { keyStates &= ~toState(keyCode); }
+    /* getKeyStates() bitmask, kept by the input layer whatever the game's keyPressed does. */
+    public void __keyState(int keyCode, boolean down) {
+        int b = toState(keyCode);
+        if (down) keyStates |= b; else keyStates &= ~b;
+    }
 
     private int toState(int keyCode) {
         switch (getGameAction(keyCode)) {

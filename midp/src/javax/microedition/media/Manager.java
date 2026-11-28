@@ -3,22 +3,68 @@ package javax.microedition.media;
 import java.io.InputStream;
 import javax.microedition.media.control.VolumeControl;
 
-/* No-op audio: createPlayer returns a silent Player so the game's sound code runs without
- * crashing. Real I2S playback is a later increment. */
+/* Players for MIDI (audio/midi, audio/mid, audio/x-midi...) and WAV (PCM / IMA-ADPCM) are played
+ * by the native engine (board.Audio -> espjvm/audio/j2me_audio.c); the format is detected from
+ * the data itself, not the declared type. Anything else (AMR, MP3, tone sequences...) gets a
+ * silent NullPlayer so the game's sound code still runs. */
 public class Manager {
     public static final String TONE_DEVICE_LOCATOR = "device://tone";
+    public static final String MIDI_DEVICE_LOCATOR = "device://midi";
+
+    private static final String[] TYPES = { "audio/midi", "audio/mid", "audio/x-midi", "audio/sp-midi",
+                                            "audio/x-wav", "audio/wav", "audio/x-tone-seq" };
 
     public static Player createPlayer(InputStream stream, String type) throws MediaException {
-        System.out.println("[media] createPlayer " + type);
+        if (stream == null) throw new IllegalArgumentException("stream is null");
+        byte[] data;
+        try { data = readAll(stream); }
+        catch (java.io.IOException e) { throw new MediaException("read failed: " + e); }
+        int h = -1;
+        try { h = board.Audio.load(data, 0, data.length); } catch (Throwable t) {}
+        System.out.println("[media] createPlayer " + type + " " + data.length + "B -> " + (h > 0 ? "native #" + h : "silent"));
+        if (h > 0) return new NativePlayer(h, type);
         return new NullPlayer();
     }
+
     public static Player createPlayer(String locator) throws MediaException {
-        System.out.println("[media] createPlayer " + locator);
+        if (locator == null) throw new IllegalArgumentException("locator is null");
+        System.out.println("[media] createPlayer " + locator + " (silent)");
         return new NullPlayer();
     }
-    public static void playTone(int note, int duration, int volume) throws MediaException {}
-    public static String[] getSupportedContentTypes(String protocol) { return new String[0]; }
+
+    public static void playTone(int note, int duration, int volume) throws MediaException {
+        if (note < 0 || note > 127 || duration <= 0) throw new IllegalArgumentException("bad tone");
+        try { board.Audio.tone(note, duration, volume); } catch (Throwable t) {}
+    }
+
+    public static String[] getSupportedContentTypes(String protocol) {
+        String[] r = new String[TYPES.length];
+        System.arraycopy(TYPES, 0, r, 0, r.length);
+        return r;
+    }
+
     public static String[] getSupportedProtocols(String contentType) { return new String[0]; }
+
+    private static byte[] readAll(InputStream in) throws java.io.IOException {
+        int avail = 0;
+        try { avail = in.available(); } catch (java.io.IOException e) {}
+        byte[] buf = new byte[avail > 0 ? avail : 4096];
+        int n = 0;
+        while (true) {
+            if (n == buf.length) {
+                byte[] nb = new byte[buf.length * 2];
+                System.arraycopy(buf, 0, nb, 0, n);
+                buf = nb;
+            }
+            int r = in.read(buf, n, buf.length - n);
+            if (r < 0) break;
+            n += r;
+        }
+        if (n == buf.length) return buf;
+        byte[] out = new byte[n];
+        System.arraycopy(buf, 0, out, 0, n);
+        return out;
+    }
 }
 
 /* Silent Player + VolumeControl. Fires STARTED then END_OF_MEDIA on start() so games that

@@ -504,18 +504,53 @@ public final class Class<T> implements Type, TypeDescriptor.OfField<Class<?>> {
         }
     }
 
+    /* J2ME player: resources come from the running program jar (the game's cache jar; inflated
+     * natively if needed), falling back to files extracted under /res for the built-in app.
+     * A relative name is resolved against this class's package, as in Java SE / MIDP. */
+    private static native byte[] readResource0(String name);
+
+    /** Last resource requested (diagnostics: the J2ME display watchdog prints it on a stall). */
+    public static volatile String lastResource;
+
     public java.io.InputStream getResourceAsStream(String name) {
-        if(name == null) return null;
-        String path = name.startsWith("/") ? name : ("/" + name);
-        try {
-            java.io.FileInputStream fis = new java.io.FileInputStream("/res" + path);
-            byte[] data = fis.readAllBytes();
-            fis.close();
-            System.out.println("[res] " + name + " (" + data.length + ")");
-            return new java.io.ByteArrayInputStream(data);
-        } catch(java.io.IOException e) {
+        if(name == null) throw new NullPointerException();
+        String path;
+        if(name.startsWith("/")) path = name.substring(1);
+        else {
+            String cn = getName();
+            int dot = cn.lastIndexOf('.');
+            path = (dot < 0) ? name : cn.substring(0, dot + 1).replace('.', '/') + name;
+        }
+        lastResource = path;
+        byte[] data = readResource0(path);
+        if(data == null) {
+            try {
+                java.io.FileInputStream fis = new java.io.FileInputStream("/res/" + path);
+                data = fis.readAllBytes();
+                fis.close();
+            } catch(java.io.IOException e) {
+                data = null;
+            }
+        }
+        if(data == null) {
             System.out.println("[res NULL] " + name);
             return null;
+        }
+        return new java.io.ByteArrayInputStream(data);
+    }
+
+    /** CLDC/MIDP Class.newInstance(): public no-arg constructor. */
+    @SuppressWarnings("unchecked")
+    public T newInstance() throws InstantiationException, IllegalAccessException {
+        try {
+            return getConstructor().newInstance();
+        } catch(NoSuchMethodException e) {
+            throw new InstantiationException(getName());
+        } catch(java.lang.reflect.InvocationTargetException e) {
+            Throwable c = e.getCause();
+            if(c instanceof RuntimeException) throw (RuntimeException)c;
+            if(c instanceof Error) throw (Error)c;
+            throw new InstantiationException(getName() + ": " + c);
         }
     }
 

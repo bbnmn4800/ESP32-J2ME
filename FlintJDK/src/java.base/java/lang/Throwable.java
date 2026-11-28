@@ -5,6 +5,10 @@ public class Throwable {
     private Throwable cause = this;
     private int suppressedCount;
     private Throwable[] suppressedExceptions;
+    /* Throw-site frames (method, pc pairs), filled by the VM (FExec::captureTrace). */
+    private int[] __flintTrace;
+
+    private static native String traceString0(int[] trace);
 
     public Throwable() {
         detailMessage = null;
@@ -97,14 +101,17 @@ public class Throwable {
     }
 
     public void printStackTrace() {
-        System.out.println(toString());
-        Throwable c = cause;
-        if(c != null && c != this) System.out.println("Caused by: " + c.toString());
+        printStackTrace(System.out);
     }
+
     public void printStackTrace(java.io.PrintStream s) {
         s.println(toString());
-        Throwable c = cause;
-        if(c != null && c != this) s.println("Caused by: " + c.toString());
+        if(__flintTrace != null) s.print(traceString0(__flintTrace));
+        Throwable c = getCause();
+        if(c != null) {
+            s.print("Caused by: ");
+            c.printStackTrace(s);
+        }
     }
 
 }

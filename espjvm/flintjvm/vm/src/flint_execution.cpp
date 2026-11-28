@@ -446,6 +446,33 @@ bool FExec::getStackTrace(uint32_t index, StackFrame *stackTrace, bool *isEndSta
     }
 }
 
+/* Record where an exception was thrown (method + pc per frame) in the hidden int[] field
+ * Throwable.__flintTrace, once, at the throw site. Throwable.printStackTrace formats it. */
+void FExec::captureTrace(JObject *obj) {
+    if(obj == NULL || ((uint32_t)obj & 0x01) != 0) return;
+    FieldValue *fv = obj->getField(NULL, "__flintTrace");
+    if(fv == NULL || fv->getObj() != NULL) return;
+    MethodInfo *ms[16];
+    uint32_t pcs[16];
+    uint32_t n = 0;
+    for(uint32_t i = 0; i < 16; i++) {
+        StackFrame f;
+        bool end = false;
+        if(!getStackTrace(i, &f, &end) || f.method == NULL) break;
+        ms[n] = f.method; pcs[n] = f.pc; n++;
+        if(end) break;
+    }
+    if(n == 0) return;
+    JThrowable *saved = excp;
+    excp = NULL;
+    jintArray arr = newIntArray(n * 2);
+    excp = saved;
+    if(arr == NULL) return;
+    int32_t *d = (int32_t *)arr->getData();
+    for(uint32_t i = 0; i < n; i++) { d[2 * i] = (int32_t)ms[i]; d[2 * i + 1] = (int32_t)pcs[i]; }
+    fv->setObj(arr);
+}
+
 bool FExec::readLocal(uint32_t stackIndex, uint32_t localIndex, uint32_t *value, bool *isObject) const {
     StackFrame stackTrace;
     if(!getStackTrace(stackIndex, &stackTrace, 0)) return false;
@@ -2219,6 +2246,7 @@ void FExec::exec(bool initOpcodeLabels) {
         MethodInfo *traceMethod = method;
         JObject *obj = excp;
         if(((uint32_t)obj & 0x01) != 0) return; /* Is a fatal error, not a throwable, Cannot be handled */
+        captureTrace(obj);
         if(dbg && dbg->exceptionIsEnabled())
             dbg->caughtException(this);
         while(1) {
@@ -2276,6 +2304,7 @@ void FExec::exec(bool initOpcodeLabels) {
         JObject *obj = (JObject *)stack[sp];
         if(obj != 0) {
             JClass *catchType = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
+            if(catchType == NULL) goto exception_handler;   /* class could not be loaded */
             bool isIns = flint->isInstanceof(this, obj, catchType);
             if(isIns == false) {
                 if(excp == NULL) {
@@ -2290,7 +2319,13 @@ void FExec::exec(bool initOpcodeLabels) {
     }
     op_instanceof: {
         JObject *obj = stackPopObject();
+        if(obj == NULL) {                       /* JVMS: null instanceof T == 0 (was a NULL deref) */
+            stackPushInt32(0);
+            pc += 3;
+            goto *opcodes[code[pc]];
+        }
         JClass *type = method->loader->getConstClass(this, ARRAY_TO_INT16(&code[pc + 1]));
+        if(type == NULL) goto exception_handler;   /* class could not be loaded */
         bool isIns = flint->isInstanceof(this, obj, type);
         if(isIns == true)
             stackPushInt32(1);

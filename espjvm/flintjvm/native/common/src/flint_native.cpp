@@ -40,6 +40,11 @@
 #include "flint_native_touch.h"
 /* Native PNG decoder (ROM miniz inflate) for the MIDP image path. */
 #include "flint_native_png.h"
+/* Sound: MIDI/WAV/tone engine behind javax.microedition.media (espjvm/audio). */
+#include "flint_native_audio.h"
+/* J2ME player: SD card, game launching, jar entries (espjvm/j2me). */
+#include "flint_native_sys.h"
+#include "flint_native_pix.h"
 
 static constexpr NativeClass BASE_NATIVE_CLASS_LIST[] = {
     NATIVE_CLASS("java/lang/Math",                    mathMethods),
@@ -75,6 +80,10 @@ static constexpr NativeClass BASE_NATIVE_CLASS_LIST[] = {
     NATIVE_CLASS("board/Lcd",                         lcdMethods),
     NATIVE_CLASS("board/Touch",                       touchMethods),
     NATIVE_CLASS("board/Png",                         pngMethods),
+    NATIVE_CLASS("board/Audio",                       audioMethods),
+    NATIVE_CLASS("board/Sys",                         sysMethods),
+    NATIVE_CLASS("java/lang/Throwable",               throwableMethods),
+    NATIVE_CLASS("board/Pix",                         pixMethods),
 };
 
 JNMPtr NativeClass::findNativeMethod(MethodInfo *methodInfo) {

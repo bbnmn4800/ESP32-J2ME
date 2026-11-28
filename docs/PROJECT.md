@@ -39,8 +39,10 @@ to the repo root.
 - `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y` is mandatory for this engineering-sample chip.
 - Wi-Fi/BT is on the **ESP32-C6** co-processor (ESP-Hosted over SDIO) — not wired up; not needed yet.
   `flint.net.WiFi.isSupported()` returns false on the P4.
-- microSD: SDMMC 4-bit (CLK 43, CMD 44, D0–D3 39–42), card power from on-chip **LDO ch4 @ 3.3 V**
-  (see BSP README gotcha #3). Not wired up yet — next milestone.
+- **Audio**: ES8311 codec (I²C 0x18, shared bus with the GT911 → `board_i2c_bus()` in `touch.c`) on I2S0
+  (MCLK 13, BCLK 12, LRCK 10, DOUT 9), NS4150 speaker amp enabled by GPIO11 — `boards/JC4880P443C/main/audio_hw.c`.
+- **microSD**: SDMMC slot 0, 4-bit (CLK 43, CMD 44, D0–D3 39–42), card power from on-chip **LDO ch4 @ 3.3 V**
+  (`boards/JC4880P443C/main/sdcard.c`). FAT32, mounted as FatFs drive **`1:`** (and `/sdcard` in the VFS).
 
 ---
 
@@ -49,15 +51,20 @@ to the repo root.
 ```
 FlintJDK/src/java.base/     java.base (Object, String, Class.getResourceAsStream, util, io…) → files/lib/java.base.jar
 midp/src/                   MIDP/CLDC shim: javax.microedition.{lcdui,lcdui.game,midlet,media,rms,io}
-                            + board.{Lcd,Touch,Png} native bridges                       → files/lib/midp.jar
-apps/GameRun/src/Main.java  launcher: instantiates the MIDlet, startApp                  → files/FlintApp.jar
+                            + board.{Lcd,Touch,Png,Audio} native bridges                       → files/lib/midp.jar
+midp/src/j2me/              Launcher (game menu) + GameBoot (starts MIDlet-1 of a game jar)
+apps/GameRun/src/Main.java  legacy built-in Diamond Rush entry (menu item "Built-in app") → files/FlintApp.jar
 espjvm/flintjvm/vm/src/     VM core (flint.cpp, flint_execution.cpp, flint_class_loader.cpp, zip reader)
 espjvm/flintjvm/impl/src/   FatFs file API, FreeRTOS threads (Java stacks in PSRAM), lwIP
 espjvm/core/src/            app_main, board init per chip (esp_board_esp32_*.cpp), USB-Serial-JTAG debugger
 espjvm/system_api/src/      console I/O, key-input ring buffer, classpath (getClassPath)
+espjvm/j2me/                J2ME player: boot selection (launcher vs game, NVS + restart), SD mount hook,
+                            jar reader/repacker + program-jar resources, board.Sys natives
+espjvm/audio/               sound engine (board-independent): MIDI synth + WAV + tones, mixer task
+                            (j2me_audio.c) and the board.Audio bridge (flint_native_audio.cpp)
 espjvm/native/src/          flint.io natives (GPIO/ADC/I2C/SPI/UART/…; chip-guarded)
-boards/<BOARD>/main/        lcd.c, touch.c, flint_native_{lcd,touch,png}.cpp, sdkconfig.defaults, partitions.csv
-files/                      becomes the on-flash FAT "storage" partition (lib jars, FlintApp.jar, res/)
+boards/<BOARD>/main/        lcd.c, touch.c, audio_hw.c (P4), flint_native_{lcd,touch,png}.cpp, sdkconfig.defaults, partitions.csv
+files/                      becomes the on-flash FAT "storage" partition (lib jars, fonts/, FlintApp.jar, res/)
 game/                       your game JARs (git-ignored)
 tools/play.py               serial terminal that forwards keystrokes (play from the PC keyboard)
 third_party/                guition-jc4880p4-bsp (MIT) — P4 board reference
@@ -92,9 +99,59 @@ python3 tools/play.py /dev/ttyACM0 # play/monitor; quit with Ctrl-]
 | `b` | right soft key (Back) |
 | `0`–`9`, `*`, `#` | pass through |
 
-Play with **sound OFF** for now (audio/MIDI is not implemented; sound-on stalls the loop).
+Sound works on the P4 board (Nov 2026) — see *Audio* below. On the S3 board the engine runs silently
+(timing + END_OF_MEDIA only; no codec driver there yet).
 
 ---
+
+## Running games from the SD card
+
+SD card layout (FAT32): put games in **`/games/*.jar`**. The player creates `/j2me/cache/` (unpacked
+copies) and `/saves/` (game saves) itself.
+
+- **Boot** (`espjvm/j2me/j2me_boot.cpp`): with no launch request the VM runs `j2me.Launcher` from
+  `midp.jar`. Picking a game stores its path in NVS and **restarts** — every game gets a fresh VM.
+  On that boot the request is consumed, the game's cache jar becomes the program and
+  `j2me.GameBoot` starts the class named in the manifest's `MIDlet-1`. After a crash (panic reset)
+  the launcher comes back with a message.
+- **Why a cache jar:** Flint loads method bytecode lazily by seeking into the raw jar, so it only
+  understands STORED entries (and no zip comment). `j2me_jar_repack()` inflates the game jar once
+  into `/j2me/cache/<name>.jar` (+ `.id` stamp of size/date); the original file is never modified.
+- **Resources:** `Class.getResourceAsStream` → native `readResource0` reads the program jar
+  (directory cached in RAM), falling back to `/res` (the built-in app's extracted assets).
+  Relative names resolve against the class's package.
+- **Leaving a game:** `MIDlet.notifyDestroyed()` → launcher; or hold the red soft key (BK) for 3 s.
+- **Saves (RMS):** `RecordStore` persists to `<SD>/saves/<vendor_suite>/<store>.rms` (internal
+  `/saves/...` without a card), written through on every change (tmp file + rename). Full MIDP 2.0
+  API incl. `enumerateRecords`, listeners, `RecordStoreNotFoundException`.
+- **Paths:** FatFs drive prefixes (`1:/...`) count as absolute in `Flint::isAbsolutePath`.
+- **Text:** `Graphics.drawString` uses bitmap fonts `/fonts/{s,m,l}[b].fnt` generated from DejaVu Sans
+  by `tools/make_fonts.py` (Latin-1 + Cyrillic incl. Kazakh). `String` also handles UTF-8, ISO-8859-1
+  and Cp1251.
+- **Input:** touch keys go to the current Displayable for both `GameCanvas` and plain `Canvas` games
+  (`Display.pumpInput`, from repaint/flushGraphics on the game thread, plus a fallback thread when
+  the game is idle). Soft keys trigger the screen's `Command`s unless it's a full-screen Canvas.
+
+## Audio
+
+`javax.microedition.media.Manager.createPlayer(InputStream, type)` reads the stream and hands the bytes to
+`board.Audio.load()`; the format is sniffed from the data (`MThd` → MIDI type 0/1, `RIFF…WAVE` → PCM 8/16-bit
+or IMA-ADPCM). Anything else gets a silent `NullPlayer`. `Manager.playTone()` beeps.
+
+- **Engine** (`espjvm/audio/j2me_audio.c`): 32 kHz, 32 voices, 1 ms sequencer slices, one native task
+  (core 0, prio 6) mixing 256-frame blocks into `audio_hw_write()`. Instruments are procedural (2-op FM /
+  wavetable + filtered noise, picked by GM program family); channel 10 is a synthesized drum kit. No
+  SoundFont — tweak the `P_*` / `D_*` patch tables to change the sound.
+- **Boards** provide `audio_hw_init/audio_hw_write` and define `J2ME_AUDIO_HW`; without it the engine
+  runs silently but in real time, so durations and `END_OF_MEDIA` stay correct.
+- **Events**: `END_OF_MEDIA` is polled, not pushed — `Display.flush()` / `Canvas.repaint()` call
+  `board.Audio.pump()` on the game thread (same reason as touch input), and `getState()` polls too.
+  Listeners are never called while holding a shim lock (Diamond Rush's listener synchronizes on its
+  sound object, whose thread may be inside `start()` at that moment).
+- The old "sound-on stalls the loop" symptom came from the silent `NullPlayer` never sending
+  `END_OF_MEDIA`, so the game's sound thread thought a sound was always playing.
+- Host test: `espjvm/audio/j2me_audio.c` compiles on a PC with stub FreeRTOS headers — handy for
+  rendering a game's MIDIs to WAV to tune patches without flashing.
 
 ## Gotchas / lessons learned
 
@@ -116,14 +173,11 @@ Play with **sound OFF** for now (audio/MIDI is not implemented; sound-on stalls 
 **Working (both boards):** boot, MIDlet creation, display, PNG decode, menus, serial-keyboard and
 on-screen touch input, gameplay.
 
+**Done (Nov 2026):** SD card, resources from the JAR, launcher menu, persistent RMS on SD, system fonts.
+
 **Next (in order):**
-1. **SD card** on the P4 (SDMMC + LDO ch4), mounted next to the flash FAT.
-2. **Resources from inside the JAR** (`Class.getResourceAsStream` reads the zip, incl. deflate) — no
-   more `files/res` extraction, so any JAR can run as-is.
-3. **Launcher menu**: list `/sdcard/games/*.jar`, read `MIDlet-1` from each manifest, run the chosen one.
-4. **Persistent RMS** on the SD card (`/sdcard/saves/<MIDlet-Name>/<store>.rms`).
-5. Other screen sizes (128×128, 176×208, 240×320, 320×240…) — scale-to-fit in `lcd_present()`.
-6. Audio (ES8311 + I2S, MIDI/tones), Nokia UI API (`com.nokia.mid.ui.*`), more MIDP coverage.
+1. Other screen sizes (128×128, 176×208, 240×320, 320×240…) — scale-to-fit in `lcd_present()`.
+6. Audio: ToneControl / tone sequences, AMR/MP3, SoundFont option; S3 codec driver. Nokia UI API (`com.nokia.mid.ui.*`), more MIDP coverage.
 
 **Fixed VM/runtime bugs (history):** `getMethodInfo` index was `uint8_t` (classes with >256 methods);
 `invokespecial` NPE check; `String(byte[],int,int,charset)`; Latin-1 sign-extension; `GameCanvas.paint()`

@@ -22,8 +22,9 @@ files/lib/java.base.jar
 files/lib/midp.jar
 files/res/
 
-# ---- third-party game (do NOT commit) ----
-game/*.jar
+# ---- third-party games (do NOT commit): everything in game/ except its README ----
+game/*
+!game/README.md
 
 # ---- misc ----
 *.o

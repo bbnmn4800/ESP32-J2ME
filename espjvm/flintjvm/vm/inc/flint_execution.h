@@ -73,6 +73,7 @@ private:
     void terminateRequest(void);
     int32_t getStackTrace(StackFrame *stackTrace, int32_t traceSp) const;
     bool getStackTrace(uint32_t index, StackFrame *stackTrace, bool *isEndStack) const;
+    void captureTrace(JObject *obj);   /* J2ME: record throw-site frames into Throwable.__flintTrace */
     bool readLocal(uint32_t stackIndex, uint32_t localIndex, uint32_t *value, bool *isObject) const;
     bool readLocal(uint32_t stackIndex, uint32_t localIndex, uint64_t *value) const;
 

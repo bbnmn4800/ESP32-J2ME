@@ -44,7 +44,9 @@ jobject NativeConstructor_NewInstance0(FNIEnv *env, jobject obj, jobjectArray in
         return NULL;
     }
     if(exec->hasException()) {
-        env->throwNew(env->findClass("java/lang/reflect/InvocationTargetException"));
+        /* Keep the constructor's own exception pending (instead of an empty
+         * InvocationTargetException that loses it): Class.newInstance and the J2ME launcher
+         * need the real cause, e.g. a missing API class in a game's MIDlet constructor. */
         return NULL;
     }
 

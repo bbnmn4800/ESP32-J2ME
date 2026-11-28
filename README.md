@@ -100,7 +100,7 @@ python3 tools/play.py /dev/ttyACM0      # console + keyboard input; quit with Ct
 ```
 
 You should see the boot banner → `Main.main` → asset loads → the game rendering, with the
-touch keypad in the bottom strip. Play with sound **off** for now.
+touch keypad in the bottom strip. Sound on works on the P4 board (built-in speaker).
 
 ---
 
@@ -109,9 +109,12 @@ touch keypad in the bottom strip. Play with sound **off** for now.
 - ✅ Boots the genuine Gameloft `GloftDIRU` MIDlet on **ESP32-P4** and **ESP32-S3**; loads all assets.
 - ✅ MIDP + Game API render path; **native PNG decode** (real art).
 - ✅ On-screen **touch keypad** drives input on the game thread; PC keyboard via `tools/play.py`.
+- ✅ **Sound** (P4): MIDI played by a built-in FM/wavetable synth + drum kit, WAV (PCM/IMA-ADPCM),
+  tones — ES8311 codec + speaker amp over I2S.
+- ✅ **Game menu + SD card**: any `.jar` in `/games` on a FAT32 microSD; saves (RMS) stored in `/saves`
+  on the card; hold the red soft key 3 s to return to the menu.
 - ✅ Memory: all allocations routed to PSRAM.
-- 🚧 Next: SD card, resources read straight from the JAR, game-picker menu, persistent RMS saves on
-  SD, other screen sizes, audio. Details in [`docs/PROJECT.md`](docs/PROJECT.md).
+- 🚧 Next: other screen sizes, Nokia UI API, more MIDP UI (Form/List/TextBox). Details in [`docs/PROJECT.md`](docs/PROJECT.md).
 
 ## Repository layout
 

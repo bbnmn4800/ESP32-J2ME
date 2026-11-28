@@ -5,6 +5,8 @@
 #include "flint_native.h"
 
 jclass NativeClass_GetPrimitiveClass(FNIEnv *env, jstring name);
+/* J2ME player: resource bytes from the running program jar (espjvm/j2me/j2me_boot.cpp) */
+jobject NativeClass_ReadResource0(FNIEnv *env, jstring name);
 jclass NativeClass_ForName(FNIEnv *env, jstring name);
 jbool NativeClass_IsInstance(FNIEnv *env, jclass cls, jobject obj);
 jbool NativeClass_IsAssignableFrom(FNIEnv *env, jclass thisCls, jclass cls);
@@ -44,6 +46,7 @@ inline constexpr NativeMethod classMethods[] = {
     NATIVE_METHOD("getDeclaredMethods0",      "()[Ljava/lang/reflect/Method;",         NativeClass_GetDeclaredMethods0),
     NATIVE_METHOD("getDeclaredConstructors0", "()[Ljava/lang/reflect/Constructor;",    NativeClass_GetDeclaredConstructors0),
     NATIVE_METHOD("getDeclaringClass0",       "()Ljava/lang/Class;",                   NativeClass_GetDeclaringClass0),
+    NATIVE_METHOD("readResource0",            "(Ljava/lang/String;)[B",                 NativeClass_ReadResource0),
 };
 
 #endif /* __FLINT_NATIVE_CLASS_H */

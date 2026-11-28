@@ -56,6 +56,7 @@ Flint::Flint(void) : flintLock(), loaders(), classes(), utf8s(), constStr(), exe
     this->dbg = NULL;
     this->cwd = NULL;
     this->program = NULL;
+    this->mainClass = NULL;
 
     this->classOfClass = NULL;
 
@@ -231,6 +232,43 @@ const char *Flint::getProgram(void) {
     return program;
 }
 
+void Flint::setMainClass(const char *clsName) {
+    mainClass = clsName;
+}
+
+static void DumpPut(const char *s) { FlintAPI::System::consoleWrite((uint8_t *)s, (uint32_t)strlen(s)); }
+static void DumpNum(uint32_t v) {          /* no snprintf: may run on a Java (PSRAM) stack */
+    char t[12]; int n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while(v);
+    char o[12]; int k = 0;
+    while(n) o[k++] = t[--n];
+    o[k] = 0;
+    DumpPut(o);
+}
+
+void Flint::dumpThreads(void) {
+    /* Best effort: other threads keep running, so frames are read without stopping them. */
+    lock();
+    DumpPut("[threads] ---- dump ----\n");
+    for(ListNode *node = execs.root; node != NULL; node = node->next) {
+        FExec *ex = (FExec *)node;
+        DumpPut("[threads] thread");
+        JObject *w = ex->getCurrentWaiting();
+        if(w) { DumpPut(" (in wait() on "); DumpPut(w->getTypeName()); DumpPut(")"); }
+        DumpPut("\n");
+        for(uint32_t i = 0; i < 14; i++) {
+            StackFrame f;
+            bool end = false;
+            if(!ex->getStackTrace(i, &f, &end) || f.method == NULL) break;
+            DumpPut("[threads]    at "); DumpPut(f.method->loader->getName()); DumpPut(".");
+            DumpPut(f.method->name); DumpPut(" pc="); DumpNum(f.pc); DumpPut("\n");
+            if(end) break;
+        }
+    }
+    DumpPut("[threads] ---- end ----\n");
+    unlock();
+}
+
 char Flint::getPathSeparator(void) {
 #ifdef _WIN32
     return '\\';
@@ -247,6 +285,9 @@ uint16_t Flint::isAbsolutePath(const char *path, uint16_t length) {
     if(path[2] != getPathSeparator()) return 0;
     return 3;
 #else
+    /* FatFs drive prefix ("1:/games/x.jar" = SD card): absolute, root length 3 (or 2 for "1:") */
+    if((length >= 2) && (path[0] >= '0') && (path[0] <= '9') && (path[1] == ':'))
+        return ((length >= 3) && (path[2] == getPathSeparator())) ? 3 : 2;
     return ((length > 0) && (path[0] == getPathSeparator())) ? 1 : 0;
 #endif
 }
@@ -968,6 +1009,7 @@ bool Flint::start(void) {
     Manifest manifest = {};
     if(program == NULL) return false;
     if(!ReadManifest(this, program, &manifest)) return false;
+    if(mainClass != NULL) manifest.mainCls = mainClass;     /* launcher override (J2ME boot) */
     if(manifest.mainCls == NULL) manifest.mainCls = "Main";
 
     FExec *exec = Flint::newExecution(NULL);
@@ -1123,7 +1165,7 @@ void Flint::wait(FExec *ctx, JObject *obj, int64_t millis) {
         while((int64_t)(FlintAPI::System::getTimeMillis() - startTime) < millis) {
             int64_t remaining = millis - (FlintAPI::System::getTimeMillis() - startTime);
             if(remaining > 1000) remaining = 1000;
-            else if(remaining < 0) break;
+            else if(remaining <= 0) break;          /* wait(0) would block forever (see Thread.sleep0) */
             if(ctx->hasTerminateRequest() || ownerThread->getInterrupt()) break;
             if((FlintAPI::Thread::wait((uint32_t)remaining, &notifyValue) == true) && (notifyValue == (uint32_t)obj)) break;
         }

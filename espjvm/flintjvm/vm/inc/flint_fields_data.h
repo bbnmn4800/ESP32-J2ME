@@ -37,6 +37,7 @@ public:
     uint16_t hasObjField(void) const;
 
     FieldValue *getField(ConstField *field) const;
+    FieldValue *getField(ConstField *field, const class FieldInfo *declared) const;   /* exact slot of a resolved field */
     FieldValue *getField(const char *name) const;
     FieldValue *getFieldByIndex(uint32_t index) const;
 

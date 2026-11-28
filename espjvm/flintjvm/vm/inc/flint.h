@@ -24,6 +24,7 @@ private:
     FDbg *dbg;
     const char *cwd;
     const char *program;
+    const char *mainClass;
     FDict<ClassLoader> loaders;
     FDict<JClassDictNode> classes;
     FDict<Utf8DictNode> utf8s;
@@ -73,6 +74,8 @@ public:
 
     bool setProgram(const char *jarPath, uint16_t length = 0xFFFF);
     const char *getProgram(void);
+    void setMainClass(const char *clsName);
+    void dumpThreads(void);                   /* diagnostics: every Java thread's call stack to the console */   /* "pkg/Cls"; overrides the jar's Main-Class */
 
     static char getPathSeparator(void);
     static uint16_t isAbsolutePath(const char *path, uint16_t length);
