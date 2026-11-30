@@ -6,11 +6,11 @@
 
 class JArray : public JObject {
 public:
-    uint32_t getLength(void) const;
+    uint32_t getLength(void) const { return size; }
     uint32_t getSizeInByte(void) const;
     uint8_t componentSize() const;
     const char *getCompTypeName(uint16_t *length);
-    void *getData(void) const;
+    void *getData(void) const { return (void *)data; }
     void clearArray(void);
 private:
     JArray(void) = delete;
@@ -22,8 +22,8 @@ private:
 
 class JInt8Array : public JArray {
 public:
-    uint32_t getLength(void) const;
-    int8_t *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    int8_t *getData(void) const { return (int8_t *)data; }
 private:
     JInt8Array(void) = delete;
     JInt8Array(const JInt8Array &) = delete;
@@ -32,8 +32,8 @@ private:
 
 class JInt16Array : public JArray {
 public:
-    uint32_t getLength(void) const;
-    int16_t *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    int16_t *getData(void) const { return (int16_t *)data; }
 private:
     JInt16Array(void) = delete;
     JInt16Array(const JInt16Array &) = delete;
@@ -42,8 +42,8 @@ private:
 
 class JUInt16Array : public JArray {
 public:
-    uint32_t getLength(void) const;
-    uint16_t *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    uint16_t *getData(void) const { return (uint16_t *)data; }
 private:
     JUInt16Array(void) = delete;
     JUInt16Array(const JUInt16Array &) = delete;
@@ -52,8 +52,8 @@ private:
 
 class JInt32Array : public JArray {
 public:
-    uint32_t getLength(void) const;
-    int32_t *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    int32_t *getData(void) const { return (int32_t *)data; }
 private:
     JInt32Array(void) = delete;
     JInt32Array(const JInt32Array &) = delete;
@@ -62,8 +62,8 @@ private:
 
 class JFloatArray : public JArray {
 public:
-    uint32_t getLength(void) const;
-    float *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    float *getData(void) const { return (float *)data; }
 private:
     JFloatArray(void) = delete;
     JFloatArray(const JFloatArray &) = delete;
@@ -72,8 +72,8 @@ private:
 
 class JInt64Array : public JArray {
 public:
-    uint32_t getLength(void) const;
-    int64_t *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    int64_t *getData(void) const { return (int64_t *)data; }
 private:
     JInt64Array(void) = delete;
     JInt64Array(const JInt64Array &) = delete;
@@ -82,8 +82,8 @@ private:
 
 class JDoubleArray : public JArray {
 public:
-    uint32_t getLength(void) const;
-    double *getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    double *getData(void) const { return (double *)data; }
 private:
     JDoubleArray(void) = delete;
     JDoubleArray(const JDoubleArray &) = delete;
@@ -92,8 +92,8 @@ private:
 
 class JObjectArray : public JArray {
 public:
-    uint32_t getLength(void) const;
-    JObject **getData(void) const;
+    uint32_t getLength(void) const { return size; }
+    JObject **getData(void) const { return (JObject **)data; }
 private:
     JObjectArray(void) = delete;
     JObjectArray(const JObjectArray &) = delete;

@@ -29,6 +29,7 @@ typedef enum {
     UNINITIALIZED = 0x00,
     INITIALIZING = 0x01,
     INITIALIZED = 0x02,
+    INIT_FAILED = 0x03,         /* <clinit> threw: the class can never be used (JVMS 5.5) */
 } StaticInitStatus;
 
 class ClassLoader : public DictNode {
@@ -48,16 +49,21 @@ private:
     uint16_t methodsCount;
     uint16_t nestHost;
     uint16_t nestMembersCount;
+    uint16_t majorVersion;
 
     uint32_t hash;
 public:
+    uint16_t getMajorVersion(void) const { return majorVersion; }
     uint32_t monitorOwnId;
     uint32_t monitorCount;
-    /* Instance-field layout of the whole hierarchy, built once (prepareInstanceLayout):
-     * newObject copies this template instead of walking the superclasses on every `new`. */
-    class FieldValue *instTemplate;
+    /* Instance-field layout of the whole hierarchy, built once (prepareInstanceLayout): the field in
+     * each slot, NULL for the second half of a long / double. */
+    const FieldInfo **instFields;
     uint16_t instCount;
     uint16_t instObjCount;
+    uint16_t *instRefs;         /* the instObjCount slots that hold object references (collector) */
+    uint8_t instScan;           /* instances may hold references (weak ones included) */
+    uint8_t weakRef;            /* java.lang.ref.Reference or a subclass: slot 0 is a weak pointer */
     volatile uint8_t instReady;
     bool prepareInstanceLayout(FExec *ctx);
 private:
@@ -68,7 +74,9 @@ private:
     MethodInfo *methods;
     uint16_t *nestMembers;
     FieldsData *staticFields;
-    const char *filePath;
+    const uint8_t *image;       /* the class file: method code is loaded from it on the first call */
+    uint32_t imageSize;
+    bool imageOwned;
 public:
     uint32_t getHashKey(void) const override;
     int32_t compareKey(const char *key, uint16_t length) const override;
@@ -99,6 +107,7 @@ public:
         return (p.tag & 0x80) ? getConstField(ctx, poolIndex) : (ConstField *)p.value;
     }
     bool isConstResolved(uint16_t poolIndex) const { return !(poolTable[poolIndex - 1].tag & 0x80); }
+    ConstPoolTag constTag(uint16_t poolIndex) const { return poolTable[poolIndex - 1].tag; }
     uint32_t constValue(uint16_t poolIndex) const { return poolTable[poolIndex - 1].value; }
     /* Already-resolved field reference (quickened instructions only: no checks, no lock). */
     ConstField *quickConstField(uint16_t poolIndex) const { return (ConstField *)poolTable[poolIndex - 1].value; }
@@ -141,9 +150,15 @@ public:
     FieldValue *getStaticField(FExec *ctx, ConstField *field) const;
     FieldValue *getStaticField(FExec *ctx, const char *name) const;
     FieldValue *getStaticFieldByIndex(uint32_t index) const;
+    const FieldInfo *getStaticFieldInfo(uint32_t index) const { return staticFields->getFieldInfo(index); }
 
     StaticInitStatus getStaticInitStatus(void) const;
     void staticInitialized(void);
+    void staticInitFailed(void);
+    /* JVMS 5.4.3.2: the class that really declares a static field (this class, its
+     * superinterfaces, then its superclasses), or NULL. */
+    ClassLoader *findStaticFieldOwner(FExec *ctx, const ConstNameAndType *nameAndType, uint32_t depth = 0);
+    MethodInfo *findDeclaredMethod(const ConstNameAndType *nameAndType) const;   /* no code loading */
     bool initStaticFields(FExec *ctx);
     void clearStaticFields(void);
 private:

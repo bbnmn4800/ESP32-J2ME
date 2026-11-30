@@ -35,7 +35,9 @@ static bool checkParam(FNIEnv *env, jobject src, jint srcPos, jobject dest, jint
         env->throwNew(excpCls, "%s type %s is not an array", !src->isArray() ? "source" : "destination", obj->getTypeName());
         return false;
     }
-    if(src->type != dest->type) {
+    bool bothRefs = src->getTypeName()[1] >= 'L' && dest->getTypeName()[1] >= 'L' &&      /* 'L' or '[' components */
+                    (src->getTypeName()[1] == 'L' || src->getTypeName()[1] == '[') && (dest->getTypeName()[1] == 'L' || dest->getTypeName()[1] == '[');
+    if(src->type != dest->type && !bothRefs) {
         jclass excpCls = env->findClass("java/lang/ArrayStoreException");
         const char *msg = "type mismatch, can not copy %.*s[] into %.*s[]";
         uint16_t len1, len2;
@@ -63,14 +65,14 @@ static bool checkParam(FNIEnv *env, jobject src, jint srcPos, jobject dest, jint
         env->throwNew(excpCls, "destination index %d out of bounds for %.*s[%d]", destPos, len, name, ((jarray)dest)->getLength());
         return false;
     }
-    if((srcPos + length) > ((jarray)src)->getLength()) {
+    if((uint32_t)srcPos + (uint32_t)length > ((jarray)src)->getLength()) {
         jclass excpCls = env->findClass("java/lang/ArrayIndexOutOfBoundsException");
         uint16_t len;
         const char *name = ((jarray)src)->getCompTypeName(&len);
         env->throwNew(excpCls, "last source index %d out of bounds for %.*s[%d]", srcPos + length, len, name, ((jarray)src)->getLength());
         return false;
     }
-    if((destPos + length) > ((jarray)dest)->getLength()) {
+    if((uint32_t)destPos + (uint32_t)length > ((jarray)dest)->getLength()) {
         jclass excpCls = env->findClass("java/lang/ArrayIndexOutOfBoundsException");
         uint16_t len;
         const char *name = ((jarray)dest)->getCompTypeName(&len);
@@ -81,11 +83,33 @@ static bool checkParam(FNIEnv *env, jobject src, jint srcPos, jobject dest, jint
 }
 
 jvoid NativeSystem_Arraycopy(FNIEnv *env, jobject src, jint srcPos, jobject dest, jint destPos, jint length) {
+    if(src != NULL && dest != NULL && src->type == dest->type && src->type != NULL && src->type->gcKind() != JClass::GC_OBJECT) {
+        uint8_t compSz = src->type->componentSize();
+        uint32_t sh = (compSz >> 1) - (compSz >> 3);            /* log2 of 1, 2, 4, 8 */
+        if((srcPos | destPos | length) >= 0 && (uint32_t)srcPos + (uint32_t)length <= (((jarray)src)->getSizeInByte() >> sh) &&
+           (uint32_t)destPos + (uint32_t)length <= (((jarray)dest)->getSizeInByte() >> sh)) {
+            memmove((uint8_t *)((jarray)dest)->getData() + (destPos << sh), (uint8_t *)((jarray)src)->getData() + (srcPos << sh), length << sh);
+            return;
+        }
+    }
     if(checkParam(env, src, srcPos, dest, destPos, length) == false) return;
     uint8_t *srcVal = (uint8_t *)((jarray)src)->getData();
     uint8_t *dstVal = (uint8_t *)((jarray)dest)->getData();
     uint8_t compSz = ((jarray)src)->componentSize();
-    memcpy(dstVal + destPos * compSz, srcVal + srcPos * compSz, length * compSz);
+    if(src->type != dest->type && !env->isAssignableFrom(src->type, dest->type)) {
+        /* Object[] -> String[] etc.: every element is checked; the ones before a bad one are copied */
+        jobject *s = (jobject *)srcVal + srcPos, *d = (jobject *)dstVal + destPos;
+        for(int32_t i = 0; i < length; i++) {
+            if(s[i] != NULL && !((FExec *)env)->canStore(dest, s[i])) {
+                if(!((FExec *)env)->hasException())
+                    env->throwNew(env->findClass("java/lang/ArrayStoreException"), "type mismatch, can not store %s", s[i]->getTypeName());
+                return;
+            }
+            d[i] = s[i];
+        }
+        return;
+    }
+    memmove(dstVal + destPos * compSz, srcVal + srcPos * compSz, length * compSz);      /* the ranges may overlap */
 }
 
 jint NativeSystem_IdentityHashCode(FNIEnv *env, jobject obj) {
@@ -100,6 +124,29 @@ jvoid NativeSystem_Exit(FNIEnv *env, jint status) {
 }
 
 jvoid NativeSystem_Gc(FNIEnv *env) {
+    ((FExec *)env)->getFlint()->gcHint();
+}
+
+jlong NativeRuntime_FreeMemory(FNIEnv *env, jobject obj) {
+    (void)env; (void)obj;
+    uint32_t total, free;
+    FlintAPI::System::memoryInfo(&total, &free);
+    return (int64_t)free + ((FExec *)env)->getFlint()->heapFreeBytes();
+}
+
+jlong NativeRuntime_TotalMemory(FNIEnv *env, jobject obj) {
+    (void)env; (void)obj;
+    uint32_t total, free;
+    FlintAPI::System::memoryInfo(&total, &free);
+    return (int64_t)total;
+}
+
+jvoid NativeReference_Set(FNIEnv *env, jobject ref, jobject obj) {
     (void)env;
-    // TODO
+    ref->getFieldByIndex(0)->setInt32((int32_t)obj);
+}
+
+jobject NativeReference_Get(FNIEnv *env, jobject ref) {
+    (void)env;
+    return (jobject)ref->getFieldByIndex(0)->getInt32();
 }

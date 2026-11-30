@@ -44,9 +44,16 @@ jvoid NativeThread_SetPriority0(FNIEnv *env, jthread thread, jint newPriority) {
 }
 
 jvoid NativeThread_Interrupt0(FNIEnv *env, jthread thread) {
-    (void)env;
+    /* under the VM lock: a finishing thread clears its handle there before its task is deleted */
+    Flint *flint = ((FExec *)env)->getFlint();
+    flint->lock();
     FlintAPI::Thread::ThreadHandle handle = thread->getHandle();
-    FlintAPI::Thread::notify(handle, (uint32_t)handle);
+    if(handle != NULL) FlintAPI::Thread::notify(handle, (uint32_t)handle);
+    flint->unlock();
+}
+
+jint NativeThread_ActiveCount(FNIEnv *env) {
+    return ((FExec *)env)->getFlint()->threadCount();
 }
 
 jthread NativeThread_CurrentThread(FNIEnv *env) {

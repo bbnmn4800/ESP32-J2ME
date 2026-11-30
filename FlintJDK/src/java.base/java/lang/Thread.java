@@ -14,15 +14,31 @@ public class Thread implements Runnable {
     volatile boolean daemon;
     volatile int threadStatus;
 
+    private static int threadCount;
+
+    private static synchronized String nextName() {
+        return "Thread-" + (threadCount++);
+    }
+
     public Thread() {
-        this(null, null, 0);
+        this(null, nextName(), 0);
     }
 
     public Thread(Runnable task) {
-        this(task, null, 0);
+        this(task, nextName(), 0);
+    }
+
+    public Thread(String name) {
+        this(null, name, 0);
+    }
+
+    public Thread(Runnable task, String name) {
+        this(task, name, 0);
     }
 
     public Thread(Runnable task, String name, int stackSize) {
+        if(name == null)
+            throw new NullPointerException();
         this.name = name;
         this.task = task;
         this.stackSize = stackSize;
@@ -52,9 +68,30 @@ public class Thread implements Runnable {
         synchronized(this) {
             if(threadStatus != 0)
                 throw new IllegalThreadStateException();
+            threadStatus = 1;
             start0();
         }
     }
+
+    public final void join() throws InterruptedException {
+        join(0);
+    }
+
+    /* The VM wakes every thread waiting on this object when the thread ends (Flint::freeExecution).
+     * The wait is bounded anyway: the thread may end between the test and the wait. */
+    public final synchronized void join(long millis) throws InterruptedException {
+        if(millis < 0)
+            throw new IllegalArgumentException("timeout value is negative");
+        long end = System.currentTimeMillis() + millis;
+        while(isAlive()) {
+            long left = (millis == 0) ? 50 : end - System.currentTimeMillis();
+            if(left <= 0)
+                return;
+            wait(left > 50 ? 50 : left);
+        }
+    }
+
+    public static native int activeCount();
 
     public static void yield() {
         yield0();
@@ -63,7 +100,6 @@ public class Thread implements Runnable {
     public static void sleep(long millis) throws InterruptedException {
         if(millis < 0)
             throw new IllegalArgumentException("timeout value is negative");
-        if(millis > 2000) System.out.println("[sleep " + millis + "]");
         sleep0(millis);
     }
 
@@ -116,7 +152,7 @@ public class Thread implements Runnable {
     }
 
     public final String getName() {
-        return name;
+        return (name != null) ? name : "main";
     }
 
     public final void setDaemon(boolean on) {

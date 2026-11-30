@@ -29,3 +29,12 @@ game/*
 # ---- misc ----
 *.o
 *.class
+
+# ---- conformance suite outputs ----
+files/test/
+tools/conform/out/
+tools/dev/out/
+__pycache__/
+tools/conform/bin/
+tools/dev/pixtest/span_code.inc
+tools/dev/pixtest/fast_mem_test.inc

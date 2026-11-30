@@ -3,6 +3,8 @@
  * Runs in the USB-Serial-JTAG receive task (commands) plus a small key-script task.
  */
 #include "j2me_console.h"
+#include "flint_jit.h"
+#include "j2me_cprof.h"
 #include "j2me_boot.h"
 
 #include <stdlib.h>
@@ -20,6 +22,8 @@
 #include "flint.h"
 #include "flint_system_api.h"
 #include "flint_vmstats.h"
+#include "flint_method_info.h"
+#include "flint_class_loader.h"
 
 using namespace FlintAPI::IO;
 
@@ -96,10 +100,22 @@ static int parse_key(const char *t)
 
 /* ------------------------------------------------------------------------------------------ */
 /* Screenshot                                                                                  */
+static void out_line(const char *s) { out_blocking(s, (uint32_t)strlen(s)); }
+
 static const uint8_t *volatile s_fb;
 static volatile int s_fbW, s_fbH;
 
-void j2me_console_set_fb(const uint8_t *fb, int w, int h) { s_fb = fb; s_fbW = w; s_fbH = h; }
+static uint8_t *volatile s_shotBuf;                /* !shot waits for the next presented frame ... */
+static volatile int s_shotDone;
+
+/* Called by the board's LCD native for every frame it presents, on the game's thread: the frame is
+ * complete here, so this is where a screenshot is taken. */
+void j2me_console_set_fb(const uint8_t *fb, int w, int h)
+{
+    s_fb = fb; s_fbW = w; s_fbH = h;
+    uint8_t *buf = s_shotBuf;
+    if (buf) { memcpy(buf, fb, (size_t)w * h * 2); s_shotBuf = NULL; s_shotDone = 1; }
+}
 
 static void shot(void)
 {
@@ -109,12 +125,25 @@ static void shot(void)
     uint32_t n = (uint32_t)(w * h * 2);
     uint8_t *copy = (uint8_t *)malloc(n);          /* consistent snapshot, the game keeps drawing */
     if (!copy) { out("[shot] out of memory\n"); return; }
-    memcpy(copy, fb, n);
+    s_shotDone = 0;
+    s_shotBuf = copy;
+    for (int i = 0; i < 1500 && !s_shotDone; i++) vTaskDelay(pdMS_TO_TICKS(1));
+    if (!s_shotDone) {                             /* ... unless the screen is not being redrawn */
+        s_shotBuf = NULL;
+        vTaskDelay(pdMS_TO_TICKS(5));
+        memcpy(copy, fb, n);
+    }
     static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     char line[160];
     char *p = line;
     memcpy(p, "\n#SHOT ", 7); p += 7;
-    p = put_int(p, w); *p++ = ' '; p = put_int(p, h); *p++ = ' '; p = put_int(p, (int)n); *p++ = '\n';
+    p = put_int(p, w); *p++ = ' '; p = put_int(p, h); *p++ = ' '; p = put_int(p, (int)n); *p++ = ' ';
+#ifdef PIX565_NATIVE
+    *p++ = '1';
+#else
+    *p++ = '0';
+#endif
+    *p++ = '\n';
     out_blocking(line, (uint32_t)(p - line));
     /* lines: "#S <seq> <sum16> <base64 of 96 bytes>" */
     int seq = 0;
@@ -259,10 +288,204 @@ static void blitbench(void)
     }
 }
 
+/* ---- object inspector: !obj <pkg/Class> [field[.field...]] ---------------------------------- */
+static char *put_str(char *p, char *end, const char *s) { while (*s && p < end) *p++ = *s++; return p; }
+
+static void show_value(const FieldInfo *fi, FieldValue *v)
+{
+    char b[200], *p = b, *end = b + sizeof b - 2;
+    p = put_str(p, end, "[obj]   "); p = put_str(p, end, fi->name); p = put_str(p, end, " "); p = put_str(p, end, fi->desc); p = put_str(p, end, " = ");
+    char c = fi->desc[0];
+    if (c == 'L' || c == '[') {
+        JObject *o = v->getObj();
+        if (!o) p = put_str(p, end, "null");
+        else {
+            p = put_str(p, end, o->getTypeName());
+            if (o->isArray()) { p = put_str(p, end, " length "); p = put_int(p, (int)((JArray *)o)->getLength()); }
+            else if (!strcmp(o->getTypeName(), "java/lang/String")) {
+                JString *s = (JString *)o;
+                p = put_str(p, end, " \"");
+                for (uint32_t i = 0; i < s->getLength() && i < 60 && p < end; i++) *p++ = (char)s->getCharAt(i);
+                p = put_str(p, end, "\"");
+            }
+        }
+    }
+    else p = put_int(p, v->getInt32());
+    *p++ = '\n'; *p = 0;
+    out(b);
+}
+
+static void inspect(const char *cls, char *path)
+{
+    Flint *f = j2me_boot_flint();
+    ClassLoader *ld = f ? f->loadedClass(cls) : NULL;
+    if (!ld || ld->getStaticInitStatus() == UNINITIALIZED) { out("[obj] class not loaded\n"); return; }
+    JObject *o = NULL;
+    for (char *name = path; name && *name; ) {
+        char *dot = strchr(name, '.');
+        if (dot) *dot++ = 0;
+        FieldValue *v = o ? o->getField(NULL, name) : ld->getStaticField(NULL, name);
+        if (!v) { out("[obj] no such field\n"); return; }
+        o = v->getObj();
+        if (!o || !f->isObject(o)) { out("[obj] null (or not an object)\n"); return; }
+        name = dot;
+    }
+    if (!o) {
+        for (uint16_t i = 0; i < ld->getFieldsCount(); i++) {
+            FieldInfo *fi = ld->getFieldInfo(i);
+            if (fi->accessFlag & FIELD_STATIC) show_value(fi, ld->getStaticField(NULL, fi->name));
+        }
+    }
+    else if (o->isArray() && o->getTypeName()[1] != 'L' && o->getTypeName()[1] != '[') {
+        JArray *a = (JArray *)o;
+        char b[240], *p = put_str(b, b + 60, "[obj]   ");
+        for (uint32_t i = 0; i < a->getLength() && i < 20; i++) {
+            const void *d = a->getData();
+            int sz = a->componentSize();
+            p = put_int(p, sz == 1 ? ((const int8_t *)d)[i] : sz == 2 ? ((const int16_t *)d)[i] : sz == 4 ? ((const int32_t *)d)[i] : (int)((const int64_t *)d)[i]);
+            *p++ = ' ';
+        }
+        *p++ = '\n'; *p = 0;
+        out(b);
+    }
+    else if (o->isArray()) {
+        char b[120];
+        JArray *a = (JArray *)o;
+        for (uint32_t i = 0; i < a->getLength() && i < 20; i++) {
+            JObject *e = ((JObject **)a->getData())[i];
+            char *p = put_str(b, b + 100, "[obj]   "); p = put_int(p, (int)i); p = put_str(p, b + 100, ": "); p = put_str(p, b + 100, e ? e->getTypeName() : "null");
+            *p++ = '\n'; *p = 0;
+            out(b);
+        }
+    }
+    else {
+        ClassLoader *l = o->getClassLoader();
+        for (uint16_t i = 0; l && i < l->instCount; i++) if (l->instFields[i]) show_value(l->instFields[i], o->getFieldByIndex(i));
+    }
+}
+
+/* ---- Java sampling profiler (!jprof start | stop) ------------------------------------------ */
+#define JP_SLOTS 512
+typedef struct { MethodInfo *m; uint32_t n; } JpSlot;
+static JpSlot *s_jp;
+static volatile bool s_jpRun;
+static uint32_t s_jpTotal, s_jpWaiting;
+
+static void jp_cb(MethodInfo *m, bool waiting, void *arg)
+{
+    (void)arg;
+    if (waiting) { s_jpWaiting++; return; }
+    if (m == NULL) return;
+    uint32_t h = ((uint32_t)m >> 3) & (JP_SLOTS - 1);
+    for (int i = 0; i < JP_SLOTS; i++) {
+        JpSlot *e = &s_jp[(h + i) & (JP_SLOTS - 1)];
+        if (e->m == m) { e->n++; break; }
+        if (e->m == NULL) { e->m = m; e->n = 1; break; }
+    }
+    s_jpTotal++;
+}
+
+static void jp_task(void *arg)
+{
+    (void)arg;
+    while (s_jpRun) {
+        Flint *f = j2me_boot_flint();
+        if (f) f->sampleThreads(jp_cb, NULL);
+        vTaskDelay(1);
+    }
+    vTaskDelete(NULL);
+}
+
+static void jprof(const char *what)
+{
+    if (!strcmp(what, "start")) {
+        if (s_jpRun) return;
+        if (!s_jp) s_jp = (JpSlot *)heap_caps_malloc(JP_SLOTS * sizeof(JpSlot), MALLOC_CAP_INTERNAL);
+        if (!s_jp) { out("[jprof] no memory\n"); return; }
+        memset(s_jp, 0, JP_SLOTS * sizeof(JpSlot));
+        s_jpTotal = s_jpWaiting = 0;
+        s_jpRun = true;
+        xTaskCreatePinnedToCore(jp_task, "jprof", 3072, NULL, 7, NULL, 0);
+        out("[jprof] sampling started\n");
+        return;
+    }
+    s_jpRun = false;
+    vTaskDelay(pdMS_TO_TICKS(20));
+    if (!s_jp || s_jpTotal == 0) { out("[jprof] no samples\n"); return; }
+    char b[200];
+    for (int k = 0; k < 25; k++) {                     /* top 25, selection by count */
+        int best = -1;
+        for (int i = 0; i < JP_SLOTS; i++) if (s_jp[i].m && s_jp[i].n && (best < 0 || s_jp[i].n > s_jp[best].n)) best = i;
+        if (best < 0) break;
+        MethodInfo *m = s_jp[best].m;
+        char *p = b;
+        const char *a = "[jprof] "; while (*a) *p++ = *a++;
+        uint32_t pct10 = (uint32_t)((uint64_t)s_jp[best].n * 1000 / s_jpTotal);
+        p = put_int(p, (int)(pct10 / 10)); *p++ = '.'; p = put_int(p, (int)(pct10 % 10)); *p++ = '%'; *p++ = ' ';
+        a = m->loader->getName(); while (*a && p < b + 120) { *p++ = (*a == '/') ? '.' : *a; a++; }
+        *p++ = '.';
+        a = m->name; while (*a && p < b + 160) *p++ = *a++;
+        a = m->desc; while (*a && p < b + 190) *p++ = *a++;
+        *p++ = '\n'; *p = 0;
+        out(b);
+        s_jp[best].n = 0;
+    }
+    char t[80], *p = t;
+    const char *a = "[jprof] samples "; while (*a) *p++ = *a++;
+    p = put_int(p, (int)s_jpTotal);
+    a = " (+ waiting "; while (*a) *p++ = *a++;
+    p = put_int(p, (int)s_jpWaiting);
+    *p++ = ')'; *p++ = '\n'; *p = 0;
+    out(t);
+}
+
+#ifdef FLINT_OPSTAT
+extern uint32_t g_opc[256];
+extern uint16_t *g_oppair;
+static void opstat(void)
+{
+    if (!g_oppair) {
+        g_oppair = (uint16_t *)heap_caps_calloc(65536, 2, MALLOC_CAP_SPIRAM);
+        memset(g_opc, 0, sizeof g_opc);
+        out("[opstat] counting started\n");
+        return;
+    }
+    uint64_t total = 0;
+    for (int i = 0; i < 256; i++) total += g_opc[i];
+    char b[96];
+    for (int k = 0; k < 40; k++) {
+        int best = -1;
+        for (int i = 0; i < 256; i++) if (g_opc[i] && (best < 0 || g_opc[i] > g_opc[best])) best = i;
+        if (best < 0) break;
+        char *p = b; const char *a = "[opstat] op 0x"; while (*a) *p++ = *a++;
+        *p++ = "0123456789ABCDEF"[best >> 4]; *p++ = "0123456789ABCDEF"[best & 15]; *p++ = ' ';
+        p = put_int(p, (int)((uint64_t)g_opc[best] * 1000 / (total ? total : 1))); *p++ = '\n'; *p = 0;
+        out(b);
+        g_opc[best] = 0;
+    }
+    for (int k = 0; k < 40; k++) {
+        int best = -1;
+        for (int i = 0; i < 65536; i++) if (g_oppair[i] && (best < 0 || g_oppair[i] > g_oppair[best])) best = i;
+        if (best < 0) break;
+        char *p = b; const char *a = "[opstat] pair 0x"; while (*a) *p++ = *a++;
+        int x = best >> 8, y = best & 255;
+        *p++ = "0123456789ABCDEF"[x >> 4]; *p++ = "0123456789ABCDEF"[x & 15]; *p++ = ' '; *p++ = '0'; *p++ = 'x';
+        *p++ = "0123456789ABCDEF"[y >> 4]; *p++ = "0123456789ABCDEF"[y & 15]; *p++ = ' ';
+        p = put_int(p, (int)g_oppair[best]); *p++ = '\n'; *p = 0;
+        out(b);
+        g_oppair[best] = 0;
+    }
+    memset(g_oppair, 0, 65536 * 2);
+    memset(g_opc, 0, sizeof g_opc);
+}
+#else
+static void opstat(void) { out("[opstat] firmware built without FLINT_OPSTAT\n"); }
+#endif
+
 static void help(void)
 {
-    out("[console] commands: !launch <name|path>  !menu  !bench  !tap <key> [ms]  !hold <key> <ms>\n"
-        "[console]   !seq <key|key:ms|wMS>...  !shot  !prof <0|1|2>  !dump  !mem  !vmstat\n"
+    out("[console] commands: !launch <name|path>  !menu  !bench  !run <jar> <pkg/Class>  !tap <key> [ms]  !hold <key> <ms>\n"
+        "[console]   !seq <key|key:ms|wMS>...  !shot  !prof <0|1|2>  !dump  !mem  !vmstat  !jprof start|stop\n"
         "[console]   keys: 0-9 * # L R F up down left right fire\n");
 }
 
@@ -303,6 +526,24 @@ static void command(char *line)
     }
     else if (!strcmp(c, "vmstat")) vmstats_print("console");
     else if (!strcmp(c, "blitbench")) blitbench();
+#ifdef PIX_PIE
+    else if (!strcmp(c, "pietest")) {
+        extern uint32_t pix_pie_test(uint32_t *copyCycles10, uint32_t *blendCycles10);
+        uint32_t cc, bc, bad = pix_pie_test(&cc, &bc);
+        char b[96], *p = b;
+        const char *a = "[pietest] wrong pixels "; while (*a) *p++ = *a++;
+        p = put_int(p, (int)bad);
+        a = ", cycles per 8 pixels x10: copy "; while (*a) *p++ = *a++;
+        p = put_int(p, (int)cc);
+        a = ", blend "; while (*a) *p++ = *a++;
+        p = put_int(p, (int)bc);
+        *p++ = '\n'; *p = 0;
+        out(b);
+    }
+#endif
+    else if (!strcmp(c, "obj") && argc > 1) inspect(argv[1], argc > 2 ? argv[2] : NULL);
+    else if (!strcmp(c, "jprof")) jprof(argc > 1 ? argv[1] : "stop");
+    else if (!strcmp(c, "opstat")) opstat();
     else if (!strcmp(c, "dump")) { Flint *f = j2me_boot_flint(); if (f) f->dumpThreads(); }
     else if (!strcmp(c, "mem")) {
         char b[160], *p = b;
@@ -317,7 +558,59 @@ static void command(char *line)
         out(b);
     }
     else if (!strcmp(c, "menu")) j2me_boot_request(NULL);
-    else if (!strcmp(c, "bench")) j2me_boot_request("bench");
+    else if (!strcmp(c, "bench")) {                /* !bench [jit threshold, 0 = off] */
+        char req[64] = "run:/lib/midp.jar|j2me/Bench";
+        if (argc > 1 && strlen(argv[1]) < 8) { strcat(req, "|"); strcat(req, argv[1]); }
+        j2me_boot_request(req);
+    }
+    else if (!strcmp(c, "jit")) {                  /* !jit [on|off]: statistics / switch */
+        if (argc > 1 && !strcmp(argv[1], "on")) FJit::enabled = true;
+        if (argc > 1 && !strcmp(argv[1], "off")) FJit::enabled = false;
+        if (argc > 1 && !strcmp(argv[1], "map")) FJit::printMap(out_line);
+        if (argc > 2 && !strcmp(argv[1], "code")) { FJit::printCode(argv[2], out_line); return; }
+        FJit::printStats();
+    }
+    else if (!strcmp(c, "cprof")) {                /* !cprof start | stop | dump */
+        const char *what = argc > 1 ? argv[1] : "";
+        if (!strcmp(what, "start")) out(j2me_cprof_start() ? "[cprof] started\n" : "[cprof] not available\n");
+        else if (!strcmp(what, "stop")) { j2me_cprof_stop(); out("[cprof] stopped\n"); }
+        else for (int core = 0; core < 2; core++) {
+            static const char hex[] = "0123456789abcdef";
+            uint32_t n = j2me_cprof_count(core);
+            const uint32_t *s = j2me_cprof_samples(core);
+            char line[200];
+            for (uint32_t i = 0; s && i < n; i += 16) {
+                char *p = line;
+                *p++ = '#'; *p++ = 'P'; *p++ = (char)('0' + core); *p++ = ' ';
+                for (uint32_t k = i; k < n && k < i + 16; k++)
+                    for (int b = 28; b >= 0; b -= 4) *p++ = hex[(s[k] >> b) & 15];
+                *p++ = '\n';
+                out_blocking(line, (uint32_t)(p - line));
+            }
+            if (core == 1) out("#PEND\n");
+        }
+    }
+    else if (!strcmp(c, "gcstress")) {             /* !gcstress N: collect every N allocations (0 = normal) */
+        Flint *f = j2me_boot_flint();
+        if (f) f->setGcStress(argc > 1 ? (uint32_t)atoi(argv[1]) : 0);
+        out("[console] gc stress set\n");
+    }
+    else if (!strcmp(c, "run")) {                  /* !run <jar on the device> <pkg/MainClass> */
+        char req[FILE_NAME_BUFF_SIZE];
+        size_t n = 0;
+        if (argc < 3 || strlen(argv[1]) + strlen(argv[2]) + 16 > sizeof req) { out("[console] usage: !run <jar> <pkg/Class> [jit threshold, 0 = off]\n"); return; }
+        for (const char *p = "run:"; *p; ) req[n++] = *p++;
+        for (const char *p = argv[1]; *p; ) req[n++] = *p++;
+        req[n++] = '|';
+        for (const char *p = argv[2]; *p; ) req[n++] = *p++;
+        for (int i = 3; i < argc && i < 5; i++) {      /* jit threshold, argument */
+            if (n + strlen(argv[i]) + 2 > sizeof req) break;
+            req[n++] = '|';
+            for (const char *p = argv[i]; *p; ) req[n++] = *p++;
+        }
+        req[n] = 0;
+        j2me_boot_request(req);
+    }
     else if (!strcmp(c, "launch")) {
         if (argc < 2) { out("[console] usage: !launch <name|path>\n"); return; }
         const char *what = argv[1];

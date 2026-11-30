@@ -4,24 +4,30 @@
 #include "flint_execution.h"
 #include "flint_java_class.h"
 
-typedef struct {
-    FieldsData fields;
-    const char *typeName;
-    ClassLoader *classLoader;
-} InternalData;
 
-JClass::JClass(const char *typeName, ClassLoader *loader) : JObject(sizeof(FieldsData), NULL) {
+JClass::JClass(const char *typeName, ClassLoader *loader) : JObject(sizeof(FieldValue) * MAX_FIELDS, NULL) {
+    memset(data, 0, sizeof(InternalData));
     ((InternalData *)data)->typeName = typeName;
     ((InternalData *)data)->classLoader = loader;
+    uint8_t kind = GC_OBJECT, size = 0;
+    if(typeName[0] == '[') {
+        kind = (typeName[1] == 'L' || typeName[1] == '[') ? GC_REF_ARRAY : GC_PRIM_ARRAY;
+        switch(typeName[1]) {
+            case 'Z': case 'B': size = 1; break;
+            case 'C': case 'S': size = 2; break;
+            case 'J': case 'D': size = 8; break;
+            default: size = 4; break;
+        }
+    }
+    ((InternalData *)data)->gcKind = kind;
+    ((InternalData *)data)->compSize = size;
 }
+
 
 const char *JClass::getTypeName(void) const {
     return ((InternalData *)data)->typeName;
 }
 
-ClassLoader *JClass::getClassLoader(void) const {
-    return ((InternalData *)data)->classLoader;
-}
 
 char JClass::isPrimitive(const char *typeName, uint16_t length) {
     switch(Hash(typeName, length)) {
@@ -60,24 +66,6 @@ JClass *JClass::getNestMember(FExec *ctx, uint16_t index) {
     return getClassLoader()->getNestMember(ctx, index);
 }
 
-uint8_t JClass::componentSize() const {
-    const char *typeName = getTypeName();
-    if(typeName[0] != '[')
-        return 0;
-    switch(typeName[1]) {
-        case 'Z':
-        case 'B':
-            return 1;
-        case 'C':
-        case 'S':
-            return 2;
-        case 'J':
-        case 'D':
-            return 8;
-        default:
-            return 4;
-    }
-}
 
 uint32_t JClass::size(void) {
     return sizeof(JClass) + sizeof(InternalData);

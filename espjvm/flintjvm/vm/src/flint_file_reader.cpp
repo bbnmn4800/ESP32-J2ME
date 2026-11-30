@@ -1,4 +1,5 @@
 
+#include <string.h>
 #include "flint.h"
 #include "flint_file_reader.h"
 
@@ -40,16 +41,22 @@ static const char *GetName(const char *filePath) {
     return name;
 }
 
-FileReader::FileReader(void) : handle(NULL), ctx(NULL), filePath(NULL) {
+FileReader::FileReader(void) : handle(NULL), ctx(NULL), filePath(NULL), memory(NULL), memorySize(0), memoryPos(0) {
 
 }
 
 FileReader::FileReader(FExec *ctx, const char *filePath) :
-handle(NULL), ctx(ctx), filePath(filePath) {
+handle(NULL), ctx(ctx), filePath(filePath), memory(NULL), memorySize(0), memoryPos(0) {
+
+}
+
+FileReader::FileReader(FExec *ctx, const uint8_t *memory, uint32_t size) :
+handle(NULL), ctx(ctx), filePath(NULL), memory(memory), memorySize(size), memoryPos(0) {
 
 }
 
 bool FileReader::open(void) {
+    if(memory != NULL) return true;
     if(handle == NULL) {
         handle = FlintAPI::IO::fopen(filePath, FlintAPI::IO::FILE_MODE_READ);
         if(handle == NULL && ctx != NULL)
@@ -60,6 +67,7 @@ bool FileReader::open(void) {
 }
 
 bool FileReader::close(void) {
+    if(memory != NULL) return true;
     if(FlintAPI::IO::fclose(handle) != FlintAPI::IO::FILE_RESULT_OK) {
         if(ctx != NULL)
             ctx->throwNew(ctx->getFlint()->findClass(ctx, "java/io/IOException"), "FlintAPI::IO::fclose failed");
@@ -70,6 +78,12 @@ bool FileReader::close(void) {
 }
 
 int32_t FileReader::read(void *buff, uint32_t size) {
+    if(memory != NULL) {
+        if(size > memorySize - memoryPos) size = memorySize - memoryPos;
+        memcpy(buff, memory + memoryPos, size);
+        memoryPos += size;
+        return size;
+    }
     uint32_t temp;
     FlintAPI::IO::FileResult ret = FlintAPI::IO::fread(handle, buff, size, &temp);
     if(ret != FlintAPI::IO::FILE_RESULT_OK) {
@@ -134,10 +148,16 @@ int32_t FileReader::readLine(char *buff, uint32_t size) {
 }
 
 uint32_t FileReader::tell(void) {
+    if(memory != NULL) return memoryPos;
     return FlintAPI::IO::ftell(handle);
 }
 
 bool FileReader::seek(int32_t offset) {
+    if(memory != NULL) {
+        if((uint32_t)offset > memorySize) return false;
+        memoryPos = (uint32_t)offset;
+        return true;
+    }
     if(FlintAPI::IO::fseek(handle, offset) != FlintAPI::IO::FILE_RESULT_OK) {
         if(ctx != NULL)
             ctx->throwNew(ctx->getFlint()->findClass(ctx, "java/io/IOException"), "FlintAPI::IO::fseek failed");
@@ -151,6 +171,7 @@ bool FileReader::offset(int32_t offset) {
 }
 
 uint32_t FileReader::size(void) {
+    if(memory != NULL) return memorySize;
     return FlintAPI::IO::fsize(handle);
 }
 

@@ -9,9 +9,12 @@ protected:
     FlintAPI::IO::FileHandle handle;
     class FExec *ctx;
     const char *filePath;
+    const uint8_t *memory;          /* reads from here instead of a file */
+    uint32_t memorySize, memoryPos;
 public:
     FileReader(void);
     FileReader(class FExec *ctx, const char *filePath);
+    FileReader(class FExec *ctx, const uint8_t *memory, uint32_t size);
 
     bool open(void);
     bool close(void);

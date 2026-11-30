@@ -10,6 +10,7 @@
 #include "j2me_jar.h"
 #include "j2me_console.h"
 #include "flint_vmstats.h"
+#include "flint_jit.h"
 #include "flint_native_sys.h"
 
 #include <stdlib.h>
@@ -40,6 +41,7 @@ static char s_sdRoot[8];                                 /* "1:/" when a card is
 static char s_gameJar[FILE_NAME_BUFF_SIZE];
 static char s_program[FILE_NAME_BUFF_SIZE];
 static char s_msg[160];
+static char s_runArg[32];
 static Flint *s_flint;
 
 static void log(const char *s) { FlintAPI::System::consoleWrite((uint8_t *)s, (uint32_t)strlen(s)); }
@@ -179,6 +181,30 @@ void j2me_boot_select(Flint *flint, bool afterPanic)
         log("[j2me] starting JVM benchmark\n");
         return;
     }
+    if (haveReq && strncmp(req, "run:", 4) == 0) {           /* "run:<jar>|<pkg/Class>" (console !run) */
+        static char cls[FILE_NAME_BUFF_SIZE];
+        char *bar = strchr(req, '|');
+        if (bar != NULL) {
+            *bar = 0;
+            cat(s_program, sizeof s_program, req + 4);
+            char *thr = strchr(bar + 1, '|');            /* "...|<jit threshold>": 0 = interpreter only */
+            if (thr != NULL) {
+                *thr++ = 0;
+                char *arg = strchr(thr, '|');
+                if (arg != NULL) { *arg++ = 0; cat(s_runArg, sizeof s_runArg, arg); }
+                char *stress = strchr(thr, ':');             /* "<jit threshold>:<collect every N allocations>" */
+                if (stress != NULL) flint->setGcStress((uint32_t)atoi(stress + 1));
+                int n = atoi(thr);
+                if (n <= 0) FJit::enabled = false;
+                else FJit::threshold = (uint16_t)(n > 60000 ? 60000 : n);
+            }
+            cat(cls, sizeof cls, bar + 1);
+            flint->setProgram(s_program);
+            flint->setMainClass(cls);
+            log("[j2me] running "); log(cls); log("\n");
+            return;
+        }
+    }
     if (haveReq && strcmp(req, "builtin") == 0) {
         if (finfo(BUILTIN_APP, NULL) == FILE_RESULT_OK) {
             cat(s_program, sizeof s_program, BUILTIN_APP);
@@ -239,6 +265,11 @@ static jobject bytes(FNIEnv *env, uint8_t *data, uint32_t len)
 
 jstring NativeSys_SdRoot(FNIEnv *env)      { return newStr(env, s_sdRoot); }
 jstring NativeSys_GameJar(FNIEnv *env)     { return newStr(env, s_gameJar); }
+jstring NativeSys_RunArg(FNIEnv *env)
+{
+    return s_runArg[0] ? env->newString("%s", s_runArg) : NULL;
+}
+
 jstring NativeSys_BootMessage(FNIEnv *env) { return newStr(env, s_msg); }
 
 jobject NativeSys_ReadJarEntry(FNIEnv *env, jstring jar, jstring name)
@@ -322,7 +353,10 @@ jobject NativeClass_ReadResource0(FNIEnv *env, jstring name)
 {
     char n[FILE_NAME_BUFF_SIZE];
     if (!jstr(name, n, sizeof n)) return NULL;
-    uint32_t len = 0;
-    uint8_t *d = j2me_res_read(n, &len);
-    return bytes(env, d, len);
+    J2meRes res;
+    if (!j2me_res_find(n, &res)) return NULL;
+    Flint *flint = ((FExec *)env)->getFlint();
+    jarray arr = (jarray)flint->newArray((FExec *)env, flint->getByteArrayClass((FExec *)env), res.size);
+    if (!arr || !j2me_res_load(&res, arr->getData())) return NULL;
+    return arr;
 }

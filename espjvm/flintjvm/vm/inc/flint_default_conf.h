@@ -21,10 +21,18 @@
     #warning "DEFAULT_STACK_SIZE is not defined. Default value will be used"
 #endif /* DEFAULT_STACK_SIZE */
 
-#ifndef OBJECT_COUNT_TO_GC
-    #define OBJECT_COUNT_TO_GC          10000
-    #warning "OBJECT_COUNT_TO_GC is not defined. Default value will be used"
-#endif /* OBJECT_COUNT_TO_GC */
+#ifndef GC_SMALL_BYTES
+    #define GC_SMALL_BYTES              MEGA_BYTE(1)        /* collect after allocating this much in small objects (or
+                                                               half of what is alive) ... */
+#endif
+
+#ifndef GC_BYTES
+    #define GC_BYTES                    MEGA_BYTE(4)        /* ... or this much in big ones ... */
+#endif
+
+#ifndef GC_HINT_BYTES
+    #define GC_HINT_BYTES               KILO_BYTE(512)      /* ... System.gc() needs at least this much (games call it every frame) */
+#endif
 
 #ifndef MAX_OF_BREAK_POINT
     #define MAX_OF_BREAK_POINT          20

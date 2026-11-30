@@ -24,7 +24,7 @@ className(className), loader(NULL), nameAndType(nameAndType), staticValue(NULL),
 }
 
 ConstMethod::ConstMethod(const char *className, ConstNameAndType *nameAndType) :
-className(className), nameAndType(nameAndType), methodInfo(NULL) {
+className(className), nameAndType(nameAndType), methodInfo(NULL), icClass(NULL), icMethod(NULL), icMore(NULL) {
     argc = GetArgSlotCount(nameAndType->desc);
 }
 

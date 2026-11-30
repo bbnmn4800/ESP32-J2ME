@@ -97,6 +97,8 @@ static constexpr uint16_t letterUpper[] = {
     65334, 65335, 65336, 65337, 65338,
 };
 
+/* letterUpper is sorted, letterLower is not (several upper-case letters share a lower-case one),
+ * so only the former can be binary-searched. */
 static int32_t FindIndex(const uint16_t *letterList, uint16_t c) {
     int32_t r = LENGTH(letterLower) - 1;
     int32_t l = 0;
@@ -112,12 +114,31 @@ static int32_t FindIndex(const uint16_t *letterList, uint16_t c) {
     return -1;
 }
 
-jint NativeCharacter_ToLowerCase(FNIEnv *env, jchar c) {
+uint16_t CharToLower(uint16_t c) {
+    if(c < 128) return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+    if(c >= 0x410 && c <= 0x42F) return c + 32;
+    if(c >= 0x430 && c <= 0x44F) return c;
     int32_t index = FindIndex(letterUpper, c);
     return (index >= 0) ? letterLower[index] : c;
 }
 
+uint16_t CharToUpper(uint16_t c) {
+    if(c < 128) return (c >= 'a' && c <= 'z') ? c - 32 : c;
+    if(c >= 0x430 && c <= 0x44F) return c - 32;
+    if(c >= 0x410 && c <= 0x42F) return c;
+    if(c == 0xDF) return c;                     /* sharp s has no single upper-case letter */
+    if(c == 0xB5) return 0x39C;                 /* micro sign -> capital mu */
+    for(uint32_t i = 0; i < LENGTH(letterLower); i++)
+        if(letterLower[i] == c) return letterUpper[i];
+    return c;
+}
+
+jint NativeCharacter_ToLowerCase(FNIEnv *env, jchar c) {
+    (void)env;
+    return CharToLower(c);
+}
+
 jint NativeCharacter_ToUpperCase(FNIEnv *env, jchar c) {
-    int32_t index = FindIndex(letterLower, c);
-    return (index >= 0) ? letterUpper[index] : c;
+    (void)env;
+    return CharToUpper(c);
 }

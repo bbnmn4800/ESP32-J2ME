@@ -1,0 +1,20 @@
+package conf;
+
+public class TString implements Conform.Test {
+    static String np(String s) { return s == null ? "NULL" : s; }
+    public void run() throws Throwable {
+        String a = "hello", b = "hel" + "lo", c = new String("hello"), d = new StringBuffer("hel").append("lo").toString();
+        Conform.show("str.ident", "" + (a == b) + (a == c) + (a == d) + (a == c.intern()) + (d.intern() == b) + a.equals(c) + a.equals(null) + a.equals(new Object()) + (a.hashCode() == d.hashCode()));
+        Conform.show("str.sub", a.substring(2) + a.substring(1, 3) + a.substring(5) + a.substring(0, 0) + a.charAt(4) + a.length() + a.indexOf('l') + a.indexOf("lo") + a.lastIndexOf('l') + a.indexOf('l', 3) + a.indexOf("z") + a.indexOf("") + a.startsWith("he") + a.endsWith("lo") + a.startsWith("l", 2) + a.replace('l', 'L') + "  t r ".trim() + "AbC".toLowerCase() + "AbC".toUpperCase() + a.concat("!") + "".length());
+        Conform.show("str.cmp", "a".compareTo("b") + "," + "abc".compareTo("ab") + "," + "".compareTo("x") + "," + "same".compareTo("same") + "," + "Hello".equalsIgnoreCase("hELLO") + "," + "abcdef".regionMatches(true, 2, "XCDE", 1, 3));
+        Conform.show("str.hash", "".hashCode() + "," + "a".hashCode() + "," + "The quick brown fox jumps".hashCode() + "," + "Ж中".hashCode());
+        Conform.show("str.valueof", String.valueOf(5) + String.valueOf('c') + String.valueOf(true) + String.valueOf(-7L) + String.valueOf((Object) null) + String.valueOf(new char[] { 'x', 'y' }) + String.valueOf(new char[] { 'a', 'b', 'c' }, 1, 2) + Integer.toString(255, 16) + Integer.toHexString(-1) + Integer.toBinaryString(10) + Integer.toOctalString(64) + Integer.parseInt("-123") + Integer.parseInt("7f", 16) + Integer.valueOf("12") + Long.parseLong("-9000000000"));
+        StringBuffer sb = new StringBuffer(); sb.append(1).append('c').append("s").append(true).append(2L).append((Object) null).append(new char[] { 'z' }).append(-0); sb.insert(0, "ins").insert(3, 42).insert(sb.length(), 'E'); sb.deleteCharAt(1); sb.delete(2, 4); sb.setCharAt(0, 'X'); Conform.show("str.sb", sb + "," + sb.length() + sb.charAt(2)); sb.reverse(); Conform.show("str.sbrev", sb.toString()); sb.setLength(3); sb.append("end"); Conform.show("str.sblen", sb.toString());
+        StringBuffer big = new StringBuffer(); for (int i = 0; i < 500; i++) big.append(i); Conform.show("str.sbbig", big.length() + "," + big.toString().hashCode());
+        char[] ca = a.toCharArray(); ca[0] = 'J'; Conform.show("str.chars", new String(ca) + a + new String(ca, 1, 3)); char[] g = new char[6]; "abcdef".getChars(1, 4, g, 2); Conform.show("str.getchars", (int) g[0] + "" + g[2] + g[4]);
+        byte[] ub = "hé中!".getBytes("UTF-8"); Conform.put(ub.length); for (int i = 0; i < ub.length; i++) Conform.put(ub[i]); Conform.put(new String(ub, "UTF-8")); Conform.put(new String(ub, 3, 4, "UTF-8")); Conform.hash("str.utf8");
+        String uni = "АБВ-ß-￿-\u0000-z"; Conform.put(uni); Conform.put(uni.length()); Conform.put(uni.indexOf('В')); Conform.put(uni.substring(2, 5)); Conform.put(uni.charAt(5)); Conform.hash("str.unicode"); Conform.show("str.nullcat", "x" + null + np(null)); String s = ""; for (int i = 0; i < 60; i++) s += (char) ('a' + i % 26); Conform.show("str.grow", s + s.hashCode());
+        Conform.show("str.char", "" + Character.isDigit('5') + Character.isDigit('a') + Character.digit('f', 16) + Character.toUpperCase('q') + Character.toLowerCase('Q') + Character.isUpperCase('Q') + Character.isLowerCase('Q') + Character.digit('9', 8) + new Character('k').charValue()); Conform.show("str.fmt", 1.5f + "," + 0.1 + "," + 100.0 + "," + -2.25f + "," + 1e10 + "," + (0.0 / 0) + "," + (1f / 0) + "," + 3 * 0.1f + "," + 1e-5 + "," + 123456789.125);
+        Conform.show("str.wrap", new Integer(5).equals(new Integer(5)) + "" + new Integer(5).hashCode() + new Long(1L << 33).hashCode() + new Boolean(true) + new Byte((byte) -1) + new Short((short) 300) + Integer.MAX_VALUE + Integer.MIN_VALUE + Long.MAX_VALUE + Byte.MIN_VALUE + Short.MAX_VALUE + (int) Character.MAX_VALUE + new Long(5).equals(new Integer(5)) + new Integer(1000).compareTo(new Integer(999)));
+    }
+}

@@ -10,6 +10,7 @@
 jstring NativeSys_SdRoot(FNIEnv *env);
 jstring NativeSys_GameJar(FNIEnv *env);
 jstring NativeSys_BootMessage(FNIEnv *env);
+jstring NativeSys_RunArg(FNIEnv *env);
 jobject NativeSys_ReadJarEntry(FNIEnv *env, jstring jar, jstring name);
 jstring NativeSys_Prepare(FNIEnv *env, jstring jar);
 jvoid   NativeSys_Launch(FNIEnv *env, jstring jar);
@@ -31,6 +32,7 @@ inline constexpr NativeMethod throwableMethods[] = {
 inline constexpr NativeMethod sysMethods[] = {
     NATIVE_METHOD("sdRoot",       "()Ljava/lang/String;",                      NativeSys_SdRoot),
     NATIVE_METHOD("gameJar",      "()Ljava/lang/String;",                      NativeSys_GameJar),
+    NATIVE_METHOD("runArg",       "()Ljava/lang/String;",                      NativeSys_RunArg),
     NATIVE_METHOD("bootMessage",  "()Ljava/lang/String;",                      NativeSys_BootMessage),
     NATIVE_METHOD("readJarEntry", "(Ljava/lang/String;Ljava/lang/String;)[B",  NativeSys_ReadJarEntry),
     NATIVE_METHOD("prepare",      "(Ljava/lang/String;)Ljava/lang/String;",    NativeSys_Prepare),

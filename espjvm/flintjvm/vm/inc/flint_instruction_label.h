@@ -1,5 +1,11 @@
 
-static constexpr void *opcodeLabels[256] = {
+#ifdef FLINT_EXEC_IRAM
+#define FLINT_HOT_DATA __attribute__((section(".dram1.flint_labels")))
+#else
+#define FLINT_HOT_DATA
+#endif
+
+FLINT_HOT_DATA static void *const opcodeLabels[256] = {
     &&op_nop, &&op_aconst_null, &&op_iconst_m1, &&op_iconst_0, &&op_iconst_1, &&op_iconst_2, &&op_iconst_3, &&op_iconst_4,
     &&op_iconst_5, &&op_lconst_0, &&op_lconst_1, &&op_fconst_0, &&op_fconst_1, &&op_fconst_2, &&op_dconst_0, &&op_dconst_1,
     &&op_bipush, &&op_sipush, &&op_ldc, &&op_ldc_w, &&op_ldc2_w, &&op_iload, &&op_lload, &&op_fload,
@@ -61,6 +67,42 @@ static constexpr void *opcodeLabelsExit[256] = {
     &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit,
     &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit,
     &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit, &&op_exit,
+};
+
+/* every instruction goes to the collector safepoint */
+static constexpr void *opcodeLabelsGc[256] = {
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
+    &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint, &&op_gc_safepoint,
 };
 
 static constexpr void *opcodeLabelsStop[256] = {

@@ -113,7 +113,10 @@ touch keypad in the bottom strip. Sound on works on the P4 board (built-in speak
   tones — ES8311 codec + speaker amp over I2S.
 - ✅ **Game menu + SD card**: any `.jar` in `/games` on a FAT32 microSD; saves (RMS) stored in `/saves`
   on the card; hold the red soft key 3 s to return to the menu.
-- ✅ Memory: all allocations routed to PSRAM.
+- ✅ **Fast JVM**: JIT compiler for RISC-V (P4), bump-allocating object heap with a stop-the-world collector, vector-unit
+  sprite blitting. Asphalt 4 races at its own 30 fps limit.
+- ✅ **CLDC 1.1** library complete; a conformance suite (`tools/conform/`) compares the board with a desktop JDK.
+- ⚠️ The **ESP32-S3** firmware compiles with all of this, but it has not been run on that board since June 2026.
 - 🚧 Next: other screen sizes, Nokia UI API, more MIDP UI (Form/List/TextBox). Details in [`docs/PROJECT.md`](docs/PROJECT.md).
 
 ## Repository layout

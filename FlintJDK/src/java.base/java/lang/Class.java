@@ -542,16 +542,11 @@ public final class Class<T> implements Type, TypeDescriptor.OfField<Class<?>> {
     /** CLDC/MIDP Class.newInstance(): public no-arg constructor. */
     @SuppressWarnings("unchecked")
     public T newInstance() throws InstantiationException, IllegalAccessException {
-        try {
-            return getConstructor().newInstance();
-        } catch(NoSuchMethodException e) {
+        if(isInterface() || isArray() || isPrimitive() || Modifier.isAbstract(getModifiers()))
             throw new InstantiationException(getName());
-        } catch(java.lang.reflect.InvocationTargetException e) {
-            Throwable c = e.getCause();
-            if(c instanceof RuntimeException) throw (RuntimeException)c;
-            if(c instanceof Error) throw (Error)c;
-            throw new InstantiationException(getName() + ": " + c);
-        }
+        return (T)newInstance0();       /* the constructor's own exception propagates, as specified */
     }
+
+    private native Object newInstance0();
 
 }

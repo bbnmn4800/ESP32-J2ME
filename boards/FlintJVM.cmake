@@ -2,6 +2,7 @@
 set(FLINTJVM_SRCS
     "../../../espjvm/flintjvm/vm/src/flint.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_utf8.cpp"
+    "../../../espjvm/flintjvm/vm/src/flint_heap.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_hook.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_mutex.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_common.cpp"
@@ -20,11 +21,12 @@ set(FLINTJVM_SRCS
     "../../../espjvm/flintjvm/vm/src/flint_debugger.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_utf8_dict_node.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_file_reader.cpp"
-    "../../../espjvm/flintjvm/vm/src/flint_zip_file_reader.cpp"
+    "../../../espjvm/flintjvm/vm/src/flint_jar.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_java_class_dict_node.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_java_string_dict_node.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_native_interface.cpp"
     "../../../espjvm/flintjvm/vm/src/flint_vmstats.cpp"
+    "../../../espjvm/flintjvm/vm/src/flint_jit.cpp"
 
     "../../../espjvm/flintjvm/impl/src/fatfs_system_io_api.cpp"
     "../../../espjvm/flintjvm/impl/src/lwip_system_net_api.cpp"

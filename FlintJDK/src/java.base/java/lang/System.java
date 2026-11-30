@@ -8,6 +8,8 @@ import jdk.internal.vm.annotation.IntrinsicCandidate;
 public final class System {
     public static final PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out));
 
+    public static final PrintStream err = out;
+
     private System() {
 
     }

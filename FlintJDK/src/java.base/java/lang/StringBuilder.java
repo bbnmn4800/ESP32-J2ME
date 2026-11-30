@@ -25,13 +25,13 @@ public final class StringBuilder extends AbstractStringBuilder implements Compar
 
     @Override
     public StringBuilder append(String str) {
-        super.append(str, 0, str.length());
+        super.append(str);
         return this;
     }
 
     @Override
     public StringBuilder append(StringBuffer sb) {
-        super.append(sb, 0, sb.length());
+        super.append(sb);
         return this;
     }
 
@@ -209,5 +209,16 @@ public final class StringBuilder extends AbstractStringBuilder implements Compar
     @Override
     public String toString() {
         return substring(0, count);
+    }
+
+    @Override
+    public StringBuilder reverse() {
+        super.reverse();
+        return this;
+    }
+
+    @Override
+    public void getChars(int srcBegin, int srcEnd, char[] dst, int dstBegin) {
+        super.getChars(srcBegin, srcEnd, dst, dstBegin);
     }
 }

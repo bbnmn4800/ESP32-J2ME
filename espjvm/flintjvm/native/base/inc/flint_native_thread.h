@@ -10,6 +10,7 @@ jvoid NativeThread_SetPriority0(FNIEnv *env, jthread thread, jint newPriority);
 jvoid NativeThread_Interrupt0(FNIEnv *env, jthread thread);
 jthread NativeThread_CurrentThread(FNIEnv *env);
 jvoid NativeThread_Sleep0(FNIEnv *env, jlong millis);
+jint NativeThread_ActiveCount(FNIEnv *env);
 
 inline constexpr NativeMethod threadMethods[] = {
     NATIVE_METHOD("start0",        "()V",                  NativeThread_Start0),
@@ -18,6 +19,7 @@ inline constexpr NativeMethod threadMethods[] = {
     NATIVE_METHOD("interrupt0",    "()V",                  NativeThread_Interrupt0),
     NATIVE_METHOD("currentThread", "()Ljava/lang/Thread;", NativeThread_CurrentThread),
     NATIVE_METHOD("sleep0",        "(J)V",                 NativeThread_Sleep0),
+    NATIVE_METHOD("activeCount",   "()I",                  NativeThread_ActiveCount),
 };
 
 #endif /* __FLINT_NATIVE_THREAD_H */

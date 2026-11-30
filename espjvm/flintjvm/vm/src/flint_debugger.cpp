@@ -464,7 +464,7 @@ void FDbg::readLocalVariableRequest(uint32_t stackIndex, uint32_t localIndex, ui
             bool isObject = !!variableType;
             if(exec->readLocal(stackIndex, localIndex, &value, &isObject)) {
                 uint32_t responseSize = 8;
-                uint32_t valueSize = isObject ? ((JObject *)value)->size : 4;
+                uint32_t valueSize = isObject ? ((JObject *)value)->byteSize() : 4;
                 if(isObject) responseSize += 2 + strlen(((JObject *)value)->getTypeName()) + 1;
                 initDataFrame(DBG_CMD_READ_LOCAL, DBG_RESP_OK, responseSize);
                 if(!dataFrameAppend((uint32_t)valueSize)) return;
@@ -498,7 +498,7 @@ void FDbg::readFieldRequest(JObject *obj, const char *fieldName) {
         FieldValue *field = obj->getField(NULL, fieldName);
         if(field == NULL)
             return (void)sendRespCode(DBG_CMD_READ_FIELD, DBG_RESP_FAIL);
-        char c = field->getFieldInfo()->desc[0];
+        char c = obj->getFieldInfo(fieldName)->desc[0];
         if(c == 'J' || c == 'D') {
             initDataFrame(DBG_CMD_READ_FIELD, DBG_RESP_OK, 12);
             if(!dataFrameAppend((uint32_t)8)) return;
@@ -509,7 +509,7 @@ void FDbg::readFieldRequest(JObject *obj, const char *fieldName) {
             if(subObj != NULL) {
                 const char *type = subObj->getTypeName();
                 initDataFrame(DBG_CMD_READ_FIELD, DBG_RESP_OK, 8 + (2 + strlen(type) + 1));
-                if(!dataFrameAppend((uint32_t)subObj->size)) return;
+                if(!dataFrameAppend((uint32_t)subObj->byteSize())) return;
                 if(!dataFrameAppend((uint32_t)subObj)) return;
                 if(!dataFrameAppend(type)) return;
             }
@@ -575,7 +575,7 @@ void FDbg::readObjSizeAndTypeRequest(JObject *obj) {
         }
         const char *type = obj->getTypeName();
         initDataFrame(DBG_CMD_READ_SIZE_AND_TYPE, DBG_RESP_OK, 4 + (2 + strlen(type) + 1));
-        if(!dataFrameAppend((uint32_t)obj->size)) return;
+        if(!dataFrameAppend((uint32_t)obj->byteSize())) return;
         if(!dataFrameAppend(type)) return;
         dataFrameFinish();
     }

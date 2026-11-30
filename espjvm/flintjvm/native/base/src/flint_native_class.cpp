@@ -14,6 +14,18 @@ jclass NativeClass_GetPrimitiveClass(FNIEnv *env, jstring name) {
     return ((FExec *)env)->getFlint()->getPrimitiveClass((FExec *)env, name->getAscii(), name->getLength());
 }
 
+/* Class.newInstance(): the no-argument constructor, without reflection objects. */
+jobject NativeClass_NewInstance0(FNIEnv *env, jclass cls) {
+    FExec *exec = (FExec *)env;
+    MethodInfo *ctor = cls->getClassLoader()->getMethodInfo(exec, "<init>", "()V");
+    if(ctor == NULL) {
+        if(!exec->hasException())
+            env->throwNew(env->findClass("java/lang/InstantiationException"), "%s", cls->getTypeName());
+        return NULL;
+    }
+    return env->newObject(cls, ctor);
+}
+
 jclass NativeClass_ForName(FNIEnv *env, jstring name) {
     if(name == NULL) {
         env->throwNew(env->findClass("java/lang/NullPointerException"));
@@ -109,6 +121,7 @@ jobjectArray NativeClass_GetInterfaces0(FNIEnv *env, jclass cls) {
     for(uint32_t i = 0; i < count; i++) {
         jclass ifaceCls = env->findClass(loader->getInterface(i));
         if(ifaceCls == NULL) { env->freeObject(clsArr); return NULL; }
+        clsArr->getData()[i] = ifaceCls;
     }
 
     return clsArr;
@@ -311,11 +324,7 @@ jobjectArray NativeClass_GetDeclaredMethods0(FNIEnv *env, jclass cls) {
             /* modifiers */
 
             jobject method = env->newObject(methodCls, ctorId, cls, name, ptypes, retType, etypes, (int32_t)methodInfo->accessFlag & 0x1FFF);
-            if(method == NULL) {
-                ptypes->clearProtected();
-                etypes->clearProtected();
-                break;
-            }
+            if(method == NULL) break;
             env->setIntField(env->getFieldId(method, "entry"), (int32_t)methodInfo);
 
             array->getData()[aidx++] = method;
@@ -358,11 +367,7 @@ jobjectArray NativeClass_GetDeclaredConstructors0(FNIEnv *env, jclass cls) {
             if(etypes == NULL) break;
 
             jobject ctor = env->newObject(ctorCls, ctorId, cls, ptypes, etypes, (int32_t)methodInfo->accessFlag & 0x1FFF);
-            if(ctor == NULL) {
-                ptypes->clearProtected();
-                etypes->clearProtected();
-                break;
-            }
+            if(ctor == NULL) break;
             env->setIntField(env->getFieldId(ctor, "entry"), (int32_t)methodInfo);
 
             array->getData()[aidx++] = ctor;

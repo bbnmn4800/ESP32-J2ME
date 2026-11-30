@@ -12,6 +12,22 @@ jint NativeSystem_IdentityHashCode(FNIEnv *env, jobject obj);
 jvoid NativeSystem_Exit(FNIEnv *env, jint status);
 jvoid NativeSystem_Gc(FNIEnv *env);
 
+jlong NativeRuntime_FreeMemory(FNIEnv *env, jobject obj);
+jlong NativeRuntime_TotalMemory(FNIEnv *env, jobject obj);
+
+jvoid NativeReference_Set(FNIEnv *env, jobject ref, jobject obj);
+jobject NativeReference_Get(FNIEnv *env, jobject ref);
+
+inline constexpr NativeMethod runtimeMethods[] = {
+    NATIVE_METHOD("freeMemory",  "()J", NativeRuntime_FreeMemory),
+    NATIVE_METHOD("totalMemory", "()J", NativeRuntime_TotalMemory),
+};
+
+inline constexpr NativeMethod referenceMethods[] = {
+    NATIVE_METHOD("set0", "(Ljava/lang/Object;)V", NativeReference_Set),
+    NATIVE_METHOD("get0", "()Ljava/lang/Object;",  NativeReference_Get),
+};
+
 inline constexpr NativeMethod systemMethods[] = {
     NATIVE_METHOD("setOut0",           "(Ljava/io/PrintStream;)V",                   NativeSystem_setOut0),
     NATIVE_METHOD("currentTimeMillis", "()J",                                        NativeSystem_CurrentTimeMillis),

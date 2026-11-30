@@ -56,7 +56,7 @@ public:
     }
 
     bool isContain(T *node) {
-        return (node->ownerList == (void *)this) && (root != NULL);
+        return node->ownerList == (void *)this;
     }
 
     template<typename Func>

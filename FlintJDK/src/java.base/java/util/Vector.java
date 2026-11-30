@@ -83,11 +83,12 @@ public class Vector<E> extends AbstractList<E> implements List<E>, RandomAccess,
         return elementData.length;
     }
 
-    public synchronized int size() {
+    /* (one int: nothing the monitor could protect) */
+    public int size() {
         return elementCount;
     }
 
-    public synchronized boolean isEmpty() {
+    public boolean isEmpty() {
         return elementCount == 0;
     }
 
@@ -155,7 +156,7 @@ public class Vector<E> extends AbstractList<E> implements List<E>, RandomAccess,
     public synchronized E elementAt(int index) {
         if(index >= elementCount)
             throw new ArrayIndexOutOfBoundsException(index + " >= " + elementCount);
-        return elementData(index);
+        return (E)elementData[index];
     }
 
     public synchronized E firstElement() {
@@ -264,7 +265,7 @@ public class Vector<E> extends AbstractList<E> implements List<E>, RandomAccess,
     public synchronized E get(int index) {
         if(index >= elementCount)
             throw new ArrayIndexOutOfBoundsException(index);
-        return elementData(index);
+        return (E)elementData[index];
     }
 
     public synchronized E set(int index, E element) {

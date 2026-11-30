@@ -57,9 +57,9 @@ public class Launcher extends GameCanvas {
         System.out.println("[Launcher] sdRoot=" + root);
         cardInfo = root == null ? "no SD card mounted" : "";
         if (root != null) {
-            /* /games is the place; jars dropped in the card's root folder are picked up too */
-            int found = scanDir(root + "games", "/games");
-            found += scanDir(root.substring(0, root.length() - 1), "/");
+            /* /games is the place; jars in the card's root folder, and one folder down in either, count too */
+            int found = scanDir(root + "games", "/games", true);
+            found += scanDir(root.substring(0, root.length() - 1), "/", true);
             cardInfo = found + " game(s) on the card";
         }
         if (new java.io.File("/FlintApp.jar").exists()) {
@@ -75,7 +75,7 @@ public class Launcher extends GameCanvas {
         top = 0;
     }
 
-    private int scanDir(String dir, String label) {
+    private int scanDir(String dir, String label, boolean folders) {
         String[] names = new java.io.File(dir).list();
         System.out.println("[Launcher] list " + dir + " -> " + (names == null ? "null" : names.length + " entries"));
         if (names == null) return 0;
@@ -84,8 +84,13 @@ public class Launcher extends GameCanvas {
         for (int i = 0; i < names.length; i++) {
             String f = names[i];
             System.out.println("[Launcher]   " + label + " " + f);
-            if (f == null || !f.toLowerCase().endsWith(".jar")) continue;
+            if (f == null) continue;
             String path = dir + "/" + f;
+            if (!f.toLowerCase().endsWith(".jar")) {
+                boolean ours = label.equals("/") && (f.equals("games") || f.equals("j2me") || f.equals("saves"));
+                if (folders && !ours && f.indexOf('.') != 0 && new java.io.File(path).isDirectory()) n += scanDir(path, f, false);
+                continue;
+            }
             drawStatus("Reading " + f + " ...");
             items.addElement(describe(path, f));
             n++;

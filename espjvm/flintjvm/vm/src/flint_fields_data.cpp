@@ -6,166 +6,41 @@
 #include "flint_class_loader.h"
 #include "flint_fields_data.h"
 
-FieldValue::FieldValue(const FieldInfo *fieldInfo) : fieldInfo(fieldInfo), value(0) {
+FieldsData::FieldsData(void) : count(0), objCount(0), fields(NULL), infos(NULL) {
 
 }
 
-const FieldInfo *FieldValue::getFieldInfo(void) const {
-    return fieldInfo;
-}
-
-int32_t FieldValue::getInt32(void) const {
-    return (int32_t)value;
-}
-
-JObject *FieldValue::getObj(void) const {
-    return (JObject *)value;
-}
-
-int64_t FieldValue::getInt64(void) const {
-    return ((uint64_t)this[1].value << 32) | this[0].value;
-}
-
-void FieldValue::setInt32(int32_t val) {
-    value = (uint32_t)val;
-}
-
-void FieldValue::setObj(JObject *obj) {
-    value = (uint32_t)obj;
-}
-
-void FieldValue::setInt64(int64_t val) {
-    this[0].value = (uint32_t)val;
-    this[1].value = (uint64_t)val >> 32;
-}
-
-FieldsData::FieldsData(void) : count(0), objCount(0), fields(NULL) {
-
-}
-
-bool FieldsData::init(Flint *flint, FExec *ctx, ClassLoader *loader, bool isStatic) {
-    bool ret = isStatic ? initStatic(flint, ctx, loader) : initNonStatic(flint, ctx, loader);
-    if(ret == false)
-        this->destroy(flint);
-    return ret;
-}
-
-bool FieldsData::initStatic(Flint *flint, FExec *ctx, ClassLoader *loader) {
+bool FieldsData::init(Flint *flint, FExec *ctx, ClassLoader *loader) {
     uint16_t fieldsCount = loader->getFieldsCount();
-    uint16_t fieldIndex = 0;
-
+    uint32_t n = 0;
     for(uint16_t index = 0; index < fieldsCount; index++) {
         FieldInfo *fieldInfo = loader->getFieldInfo(index);
-        if((fieldInfo->accessFlag & FIELD_STATIC) == FIELD_STATIC) {
-            switch(fieldInfo->desc[0]) {
-                case 'J':   /* Long */
-                case 'D':   /* Double */
-                    count += 2;
-                    break;
-                default:
-                    count++;
-                    break;
-            }
-        }
+        if(fieldInfo->accessFlag & FIELD_STATIC) n += slotsOf(fieldInfo);
     }
+    count = (uint16_t)n;
+    if(n == 0) return true;
 
-    if(count == 0) return true;
-    fields = (FieldValue *)flint->malloc(ctx, count * sizeof(FieldValue));
-    if(fields == NULL) return false;
+    uint8_t *mem = (uint8_t *)flint->malloc(ctx, n * (sizeof(FieldValue) + sizeof(const FieldInfo *)));
+    if(mem == NULL) { count = 0; return false; }
+    memset(mem, 0, n * (sizeof(FieldValue) + sizeof(const FieldInfo *)));
+    fields = (FieldValue *)mem;
+    infos = (const FieldInfo **)(mem + n * sizeof(FieldValue));
 
+    uint32_t slot = 0;
     for(uint16_t index = 0; index < fieldsCount; index++) {
         FieldInfo *fieldInfo = loader->getFieldInfo(index);
-        if((fieldInfo->accessFlag & FIELD_STATIC) == FIELD_STATIC) {
-            new (&fields[fieldIndex++])FieldValue(fieldInfo);
-            switch(fieldInfo->desc[0]) {
-                case 'J':   /* Long */
-                case 'D':   /* Double */
-                    new (&fields[fieldIndex++])FieldValue(NULL);
-                    break;
-                case 'L':   /* Object */
-                case '[':   /* Array */
-                    objCount++;
-                    break;
-                default:
-                    break;
-            }
-        }
+        if(!(fieldInfo->accessFlag & FIELD_STATIC)) continue;
+        infos[slot] = fieldInfo;
+        if(isRef(fieldInfo)) objCount++;
+        slot += slotsOf(fieldInfo);
     }
-
     return true;
-}
-
-bool FieldsData::initNonStatic(Flint *flint, FExec *ctx, ClassLoader *loader) {
-    ClassLoader *ld = loader;
-
-    while(ld) {
-        uint16_t fieldsCount = ld->getFieldsCount();
-        for(uint16_t index = 0; index < fieldsCount; index++) {
-            FieldInfo *fieldInfo = ld->getFieldInfo(index);
-            if((fieldInfo->accessFlag & FIELD_STATIC) != FIELD_STATIC) {
-                switch(fieldInfo->desc[0]) {
-                    case 'J':   /* Long */
-                    case 'D':   /* Double */
-                        count += 2;
-                        break;
-                    default:
-                        count++;
-                        break;
-                }
-            }
-        }
-        /* Don't use ld->getSuperClass here to avoid endless recursion */
-        const char *superName = ld->getSuperClassName();
-        if(superName == NULL) break;
-        ld = flint->findLoader(ctx, superName);
-        if(ld == NULL) return false;
-    }
-
-    if(count == 0) return true;
-    fields = (FieldValue *)flint->malloc(ctx, count * sizeof(FieldValue));
-    if(fields == NULL) return false;
-
-    uint16_t fieldIndex = count;
-
-    ld = loader;
-    while(ld) {
-        uint16_t fieldsCount = ld->getFieldsCount();
-        for(int16_t index = fieldsCount - 1; index >= 0; index--) {
-            FieldInfo *fieldInfo = ld->getFieldInfo(index);
-            if((fieldInfo->accessFlag & FIELD_STATIC) != FIELD_STATIC) {
-                switch(fieldInfo->desc[0]) {
-                    case 'J':   /* Long */
-                    case 'D':   /* Double */
-                        new (&fields[--fieldIndex])FieldValue(NULL);
-                        break;
-                    case 'L':   /* Object */
-                    case '[':   /* Array */
-                        objCount++;
-                        break;
-                    default:
-                        break;
-                }
-                new (&fields[--fieldIndex])FieldValue(fieldInfo);
-            }
-        }
-        /* Don't use ld->getSuperClass here to avoid endless recursion */
-        const char *superName = ld->getSuperClassName();
-        if(superName == NULL) break;
-        ld = flint->findLoader(ctx, superName);
-        if(ld == NULL) return false;
-    }
-
-    return true;
-}
-
-uint16_t FieldsData::hasObjField(void) const {
-    return objCount;
 }
 
 FieldValue *FieldsData::getField(ConstField *field) const {
-    if(field->fieldIndex == 0 && count) {
+    if(field->fieldIndex == 0) {
         for(uint16_t i = 0; i < count; i++) {
-            const FieldInfo *fieldInfo = fields[i].fieldInfo;
+            const FieldInfo *fieldInfo = infos[i];
             if(
                 fieldInfo != NULL &&
                 field->nameAndType->hash == fieldInfo->hash &&
@@ -181,40 +56,19 @@ FieldValue *FieldsData::getField(ConstField *field) const {
     return &fields[field->fieldIndex & 0x7FFFFFFF];
 }
 
-/* Spec-correct variant: `declared` is the FieldInfo the reference resolves to (JVMS 5.4.3.2:
- * the referenced class, then its superclasses). A subclass field that hides a superclass field
- * with the same name and type must get its own slot; matching name+desc alone returned the
- * superclass's slot (it comes first in the layout). Caches the index like getField(field). */
-FieldValue *FieldsData::getField(ConstField *field, const FieldInfo *declared) const {
-    if(field->fieldIndex == 0 && count) {
-        for(uint16_t i = 0; i < count; i++) {
-            if(fields[i].fieldInfo == declared) {
-                field->fieldIndex = i | 0x80000000;
-                break;
-            }
-        }
-        if(field->fieldIndex == 0) return getField(field);
-    }
-    return &fields[field->fieldIndex & 0x7FFFFFFF];
-}
-
 FieldValue *FieldsData::getField(const char *name) const {
-    if(count > 0) {
-        uint16_t hash = Hash(name);
-        for(uint16_t i = 0; i < count; i++) {
-            const FieldInfo *fieldInfo = fields[i].fieldInfo;
-            if(fieldInfo != NULL && hash == (uint16_t)fieldInfo->hash && strcmp(name, fieldInfo->name) == 0)
-                return &fields[i];
-        }
+    uint16_t hash = Hash(name);
+    for(uint16_t i = 0; i < count; i++) {
+        const FieldInfo *fieldInfo = infos[i];
+        if(fieldInfo != NULL && hash == (uint16_t)fieldInfo->hash && strcmp(name, fieldInfo->name) == 0)
+            return &fields[i];
     }
     return NULL;
 }
 
-FieldValue *FieldsData::getFieldByIndex(uint32_t index) const {
-    return &fields[index];
-}
-
 void FieldsData::destroy(Flint *flint) {
-    /* Objects made by Flint::newObject keep their fields inline, right after this header. */
-    if(fields && fields != (FieldValue *)(this + 1)) flint->free(fields);
+    if(fields) flint->free(fields);
+    fields = NULL;
+    infos = NULL;
+    count = objCount = 0;
 }

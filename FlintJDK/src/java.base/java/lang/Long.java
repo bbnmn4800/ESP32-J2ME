@@ -121,11 +121,8 @@ public final class Long extends Number implements Comparable<Long> {
         return new String(buf, (byte)0);
     }
 
-    public static String toString(long i) {
-        int size = stringSize(i);
-        byte[] buf = new byte[size];
-        getChars(i, size, buf);
-        return new String(buf, (byte)0);
+    public static String toString(long l) {
+        return String.valueOf(l);
     }
 
     public static String toUnsignedString(long i) {

@@ -10,7 +10,6 @@ typedef int8_t                      jbyte;
 typedef uint16_t                    jchar;
 typedef int16_t                     jshort;
 typedef int32_t                     jint;
-typedef float                       jfloat;
 typedef void                        jvoid;
 
 typedef class JObject               *jobject;
@@ -31,6 +30,19 @@ typedef class JInt64Array           *jlongArray;
 typedef class JFloatArray           *jfloatArray;
 typedef class JDoubleArray          *jdoubleArray;
 typedef class JObjectArray          *jobjectArray;
+
+/* Native arguments are passed as plain 32-bit words in integer registers (see callToNative).
+ * A real `float` parameter would be read from an FPU register on hard-float ABIs (ESP32-P4:
+ * ilp32f), i.e. garbage, so jfloat is a one-word class with the same layout instead. */
+class jfloat {
+private:
+    uint32_t bits;
+public:
+    jfloat(float value) : bits(__builtin_bit_cast(uint32_t, value)) { }
+
+    operator float() const { return __builtin_bit_cast(float, bits); }
+    void operator=(float value) { bits = __builtin_bit_cast(uint32_t, value); }
+};
 
 class jlong {
 private:

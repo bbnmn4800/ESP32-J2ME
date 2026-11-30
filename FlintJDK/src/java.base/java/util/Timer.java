@@ -1,5 +1,4 @@
 package java.util;
-// import java.util.Date;
 
 public class Timer {
     private static int nextSerialNumber = 0;
@@ -35,10 +34,9 @@ public class Timer {
         sched(task, System.currentTimeMillis() + delay, 0);
     }
 
-    // TODO
-    // public void schedule(TimerTask task, Date time) {
-    //     sched(task, time.getTime(), 0);
-    // }
+    public void schedule(TimerTask task, Date time) {
+        sched(task, time.getTime(), 0);
+    }
 
     public void schedule(TimerTask task, long delay, long period) {
         if(delay < 0)
@@ -48,12 +46,11 @@ public class Timer {
         sched(task, System.currentTimeMillis() + delay, -period);
     }
 
-    // TODO
-    // public void schedule(TimerTask task, Date firstTime, long period) {
-    //     if(period <= 0)
-    //         throw new IllegalArgumentException("Non-positive period.");
-    //     sched(task, firstTime.getTime(), -period);
-    // }
+    public void schedule(TimerTask task, Date firstTime, long period) {
+        if(period <= 0)
+            throw new IllegalArgumentException("Non-positive period.");
+        sched(task, firstTime.getTime(), -period);
+    }
 
     public void scheduleAtFixedRate(TimerTask task, long delay, long period) {
         if(delay < 0)
@@ -63,12 +60,11 @@ public class Timer {
         sched(task, System.currentTimeMillis() + delay, period);
     }
 
-    // TODO
-    // public void scheduleAtFixedRate(TimerTask task, Date firstTime, long period) {
-    //     if(period <= 0)
-    //         throw new IllegalArgumentException("Non-positive period.");
-    //     sched(task, firstTime.getTime(), period);
-    // }
+    public void scheduleAtFixedRate(TimerTask task, Date firstTime, long period) {
+        if(period <= 0)
+            throw new IllegalArgumentException("Non-positive period.");
+        sched(task, firstTime.getTime(), period);
+    }
 
     private void sched(TimerTask task, long time, long period) {
         if(time < 0)

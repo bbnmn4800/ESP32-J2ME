@@ -4,6 +4,7 @@
 #include "lwip/netdb.h"
 #include "lwip/netif.h"
 #include "flint_system_api.h"
+#include "flint_safe_region.h"
 
 using namespace FlintAPI::Net;
 
@@ -17,7 +18,8 @@ AddrInfo FlintAPI::Net::getAddrInfo(const char *hostname, const char *servname) 
     struct addrinfo hints = {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    int status = lwip_getaddrinfo(hostname, servname, &hints, &res);
+    int status;
+    { SafeRegion safe; status = lwip_getaddrinfo(hostname, servname, &hints, &res); }        /* may block */
     if(status != 0) return NULL;
     return (AddrInfo)res;
 }
@@ -71,7 +73,8 @@ static void ConvertToSockAddr(struct sockaddr_in6 *ipv6, FlintAPI::Net::SockAddr
 SockError FlintAPI::Net::connect(int32_t sock, SockAddr *addr) {
     struct sockaddr_in6 ipv6;
     ConvertToIPV6(addr, &ipv6);
-    int32_t ret = lwip_connect(sock, (struct sockaddr *)&ipv6, sizeof(ipv6));
+    int32_t ret;
+    { SafeRegion safe; ret = lwip_connect(sock, (struct sockaddr *)&ipv6, sizeof(ipv6)); }        /* may block */
     if(ret == -1) return (errno == EINPROGRESS) ? SOCK_INPROGRESS : SOCK_ERR;
     return SOCK_OK;
 }
@@ -117,7 +120,8 @@ SockError FlintAPI::Net::listen(int32_t sock, int32_t count) {
 SockError FlintAPI::Net::accept(int32_t server, SockAddr *addr, int32_t *client) {
     struct sockaddr_in6 ipv6;
     socklen_t addrLen = sizeof(ipv6);
-    int32_t cl = lwip_accept(server, (struct sockaddr *)&ipv6, &addrLen);
+    int32_t cl;
+    { SafeRegion safe; cl = lwip_accept(server, (struct sockaddr *)&ipv6, &addrLen); }        /* may block */
     if(cl >= 0) {
         ConvertToSockAddr(&ipv6, addr);
         *client = cl;
@@ -128,7 +132,7 @@ SockError FlintAPI::Net::accept(int32_t server, SockAddr *addr, int32_t *client)
 }
 
 SockError FlintAPI::Net::send(int32_t sock, uint8_t *data, uint32_t len, int32_t *sent) {
-    *sent = lwip_send(sock, data, len, 0);
+    { SafeRegion safe; *sent = lwip_send(sock, data, len, 0); }        /* may block */
     if(*sent == 0) return SOCK_CLOSED;
     if(*sent < 0) {
         if(errno == EAGAIN || errno == EWOULDBLOCK) return SOCK_PENDING;
@@ -140,14 +144,14 @@ SockError FlintAPI::Net::send(int32_t sock, uint8_t *data, uint32_t len, int32_t
 SockError FlintAPI::Net::sendTo(int32_t sock, SockAddr *addr, uint8_t *data, uint32_t len, int32_t *sent) {
     struct sockaddr_in6 ipv6;
     ConvertToIPV6(addr, &ipv6);
-    *sent = lwip_sendto(sock, data, len, 0, (struct sockaddr *)&ipv6, sizeof(ipv6));
+    { SafeRegion safe; *sent = lwip_sendto(sock, data, len, 0, (struct sockaddr *)&ipv6, sizeof(ipv6)); }        /* may block */
     if(*sent > 0) return SOCK_OK;
     else if(*sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return SOCK_PENDING;
     return SOCK_ERR;
 }
 
 SockError FlintAPI::Net::recv(int32_t sock, uint8_t *buf, uint32_t len, int32_t *read) {
-    *read = lwip_recv(sock, buf, len, 0);
+    { SafeRegion safe; *read = lwip_recv(sock, buf, len, 0); }        /* may block */
     if(*read > 0) return SOCK_OK;
     else if(*read == 0) return SOCK_CLOSED;
     else if(errno == EINTR || errno == EAGAIN) return SOCK_TIMEOUT;
@@ -158,7 +162,7 @@ SockError FlintAPI::Net::recvFrom(int32_t sock, SockAddr *addr, uint8_t *buf, ui
     struct sockaddr_in6 ipv6;
     ConvertToIPV6(addr, &ipv6);
     socklen_t addrlen = sizeof(ipv6);
-    *read = lwip_recvfrom(sock, buf, len, 0, (struct sockaddr *)&ipv6, &addrlen);
+    { SafeRegion safe; *read = lwip_recvfrom(sock, buf, len, 0, (struct sockaddr *)&ipv6, &addrlen); }        /* may block */
     if(*read > 0) return SOCK_OK;
     else if(*read < 0 && (errno == EINTR || errno == EAGAIN)) return SOCK_TIMEOUT;
     return SOCK_ERR;

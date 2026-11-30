@@ -34,7 +34,6 @@
 #define FILE_NAME_BUFF_SIZE         128
 
 #define DEFAULT_STACK_SIZE          KILO_BYTE(64)
-#define OBJECT_COUNT_TO_GC          10000
 
 #define MAX_OF_BREAK_POINT          20
 #define DBG_TX_BUFFER_SIZE          512

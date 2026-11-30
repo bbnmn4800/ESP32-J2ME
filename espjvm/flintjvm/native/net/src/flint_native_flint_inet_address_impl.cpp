@@ -73,7 +73,6 @@ jobjectArray NativeFlintInetAddressImpl_LookupAllHostAddr(FNIEnv *env, jobject o
             inetAddr->setHostName(hostname);
             inetAddr->setFamily(NET_INET6);
             inetAddr->setAddress(byteArr);
-            byteArr->clearProtected();
             inetAddr->setScopeId(scopeId);
             if(scopeId > 0)
                 inetAddr->setScopeIdSet(true);

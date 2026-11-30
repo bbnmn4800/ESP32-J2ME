@@ -14,6 +14,7 @@ jobject NativeConstructor_NewInstance0(FNIEnv *env, jobject obj, jobjectArray in
 
     jobject newObj = env->newObject(cls);
     if(newObj == NULL) return NULL;
+    exec->stackPushObject(newObj);      /* root: the constructor's frame need not keep `this` */
     exec->stackPushObject(newObj);
 
     int32_t argSlot = 1;
@@ -38,11 +39,10 @@ jobject NativeConstructor_NewInstance0(FNIEnv *env, jobject obj, jobjectArray in
     }
 
     exec->callMethod(methodInfo, argSlot);
+    exec->stackPopObject();
 
-    if(exec->hasTerminateRequest()) {
-        exec->getFlint()->freeObject(newObj);
+    if(exec->hasTerminateRequest())
         return NULL;
-    }
     if(exec->hasException()) {
         /* Keep the constructor's own exception pending (instead of an empty
          * InvocationTargetException that loses it): Class.newInstance and the J2ME launcher

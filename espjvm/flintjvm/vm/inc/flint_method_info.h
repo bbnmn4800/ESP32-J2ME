@@ -33,6 +33,8 @@ private:
     friend class MethodInfo;
     friend class ClassLoader;
     friend class FExec;
+    friend class FJit;
+    friend class JitCompiler;
 };
 
 typedef enum : uint16_t {
@@ -70,6 +72,15 @@ private:
     const char * retType;
     uint8_t *code;
 public:
+    /* JIT (flint_jit.h). jitTable: bytecode pc -> native address, NULL while the method is interpreted.
+     * jitEntry: where compiled callers jump to (a stub while there is no compiled code). */
+    uint32_t *jitTable;
+    void *jitEntry;
+    uint16_t hot;               /* calls + loop iterations left until it gets compiled */
+    uint8_t jitState;           /* 0 = not tried, 1 = compiled, 2 = cannot be compiled */
+    uint8_t jitTries;
+    uint16_t jitMisses;
+    CodeAttribute *codeAttribute(void) const { return (CodeAttribute *)code; }
     const char *getReturnType(void);
     uint8_t *getCode(void);
     uint32_t getCodeLength(void) const;
@@ -84,6 +95,8 @@ private:
 
     friend class ClassLoader;
     friend class FExec;
+    friend class FJit;
+    friend class JitCompiler;
 };
 
 #endif /* __FLINT_METHOD_INFO_H */

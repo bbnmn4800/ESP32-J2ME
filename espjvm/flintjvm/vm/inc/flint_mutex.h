@@ -9,9 +9,8 @@ using namespace std;
 
 class FMutex {
 private:
-    atomic_flag locked;
-    uint32_t lockNest;
-    volatile void *lockThread;
+    atomic<void *> owner;
+    uint32_t nest;              /* touched by the owner only */
 
     FMutex(const FMutex &) = delete;
     void operator=(const FMutex &) = delete;

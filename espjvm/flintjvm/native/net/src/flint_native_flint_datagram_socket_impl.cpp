@@ -129,9 +129,7 @@ jvoid NativeFlintDatagramSocketImpl_Receive(FNIEnv *env, jobject obj, jobject p)
             InetAddress *inetAddr = NativeFlintSocketImpl_CreateInetAddress(env, &addr);
             if(inetAddr == NULL) return;
             packet->setAddress(inetAddr);
-            inetAddr->clearProtected();
             if(inetAddr->getFamily() == NET_INET6)
-                ((Inet6Address *)inetAddr)->getAddress()->clearProtected();
             packet->setPort(addr.port);
             packet->setLength(n);
             return;

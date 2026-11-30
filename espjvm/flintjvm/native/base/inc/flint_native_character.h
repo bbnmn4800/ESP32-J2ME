@@ -4,6 +4,9 @@
 
 #include "flint_native.h"
 
+uint16_t CharToLower(uint16_t c);
+uint16_t CharToUpper(uint16_t c);
+
 jint NativeCharacter_ToLowerCase(FNIEnv *env, jchar c);
 jint NativeCharacter_ToUpperCase(FNIEnv *env, jchar c);
 

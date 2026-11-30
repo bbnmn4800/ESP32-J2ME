@@ -8,7 +8,7 @@
 
 class JString : public JObject {
 public:
-    bool setUtf8(class Flint *flint, FExec *ctx, const char *utf8);
+    bool setUtf8(class Flint *flint, FExec *ctx, const char *utf8, bool permanent = false);
     bool setAscii(class Flint *flint, FExec *ctx, const char *format, va_list args);
 
     JByteArray *getValue(void) const;

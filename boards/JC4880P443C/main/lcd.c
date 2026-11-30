@@ -1,6 +1,8 @@
 #include "lcd.h"
 
 #include <string.h>
+
+#include "pix_pie.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -23,11 +25,6 @@
 #define DSI_LANES          2
 #define DSI_LANE_MBPS      500
 #define DPI_CLK_MHZ        34
-
-/* flint.drawing stores pixels as big-endian BGR565 (the S3 panel swapped R/B in hardware).
- * The DPI framebuffer wants native little-endian RGB565, so present() converts per pixel.
- * If red and blue come out swapped on the glass, set this to 0. */
-#define LCD_SWAP_RB        1
 
 /* Visible logging goes through consoleWrite (flint_native_touch.cpp); ESP_LOG is silent here. */
 extern void touch_log(const char *s);
@@ -250,23 +247,15 @@ void lcd_keypad_set_active(int idx) {
 }
 
 /* ── Present ────────────────────────────────────────────────────────────────
- * fb = LCD_W x GAME_H big-endian BGR565 (Java byte[]). Each source pixel becomes a 2x2 block
+ * fb = LCD_W x GAME_H native RGB565 (Java byte[], see espjvm/j2me/pix565.h). Each source pixel becomes a 2x2 block
  * in the back framebuffer; the keypad strip is copied only when the back buffer's copy is
  * stale. Then the back buffer is handed to the DPI (no copy, just a cache write-back of the
  * rows we touched + scan-out retarget) and the buffers swap. */
-static inline uint16_t px_to_native(const uint8_t *p) {
-    uint16_t v = (uint16_t)((p[0] << 8) | p[1]);
-#if LCD_SWAP_RB
-    v = (uint16_t)(((v & 0x001F) << 11) | (v & 0x07E0) | (v >> 11));
-#endif
-    return v;
-}
-
 /* Present is pipelined: the game thread only copies its finished frame into a staging
  * buffer and returns; a present task on the other core waits for the panel's refresh, scales
  * 2x into the back framebuffer and swaps. That takes the vsync wait (up to one 16.7 ms refresh)
  * and the scaling off the game thread, which then works on the next frame in parallel. */
-static uint8_t          *s_stage       = NULL;      /* LCD_W x GAME_H BGR565 BE, copy of the game frame */
+static uint8_t          *s_stage       = NULL;      /* LCD_W x GAME_H RGB565, copy of the game frame */
 static SemaphoreHandle_t s_stage_ready = NULL;      /* game -> present task */
 static SemaphoreHandle_t s_stage_free  = NULL;      /* present task -> game */
 
@@ -281,12 +270,16 @@ static void present_frame(const uint8_t *fb)
 
     uint16_t *back = s_fb[s_back];
     for (int y = 0; y < GAME_H; y++) {
-        const uint8_t *src = fb + (size_t)y * LCD_W * 2;
+        const uint32_t *src = (const uint32_t *)(fb + (size_t)y * LCD_W * 2);      /* two pixels per word */
         uint32_t *dst = (uint32_t *)(back + (size_t)(y * GAME_SCALE) * LCD_PANEL_W);
-        for (int x = 0; x < LCD_W; x++) {
-            uint32_t c = px_to_native(src + x * 2);
-            dst[x] = c | (c << 16);
+        for (int x = 0; x < LCD_W; x += 4, src += 2, dst += 4) {
+            uint32_t a = src[0], b = src[1];
+            dst[0] = (a & 0xFFFF) | (a << 16);
+            dst[1] = (a >> 16) | (a & 0xFFFF0000u);
+            dst[2] = (b & 0xFFFF) | (b << 16);
+            dst[3] = (b >> 16) | (b & 0xFFFF0000u);
         }
+        dst -= LCD_W;
         memcpy(back + (size_t)(y * GAME_SCALE + 1) * LCD_PANEL_W, dst, LCD_PANEL_W * 2);
     }
 
@@ -314,6 +307,17 @@ static void present_task(void *arg)
     }
 }
 
+static void copy_frame(uint8_t *dst, const uint8_t *src, size_t n)
+{
+    while (n >= 1024 + 32) {                         /* (the vector loop reads a little past the block) */
+        uint32_t st = pie_begin();
+        pie_copy16(dst, src, 1024 / 16);
+        pie_end(st);
+        dst += 1024; src += 1024; n -= 1024;
+    }
+    memcpy(dst, src, n);
+}
+
 void lcd_present(const uint8_t *fb, uint32_t len)
 {
     if (!s_inited || fb == NULL) return;
@@ -323,8 +327,8 @@ void lcd_present(const uint8_t *fb, uint32_t len)
         size_t n = (size_t)LCD_W * GAME_H * 2;
         /* PSRAM: the copy in and the scaling out are sequential streams (cheap through the
          * cache); internal RAM is better spent on the randomly-accessed Java screen buffer. */
-        s_stage = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
-        if (s_stage == NULL) s_stage = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s_stage = heap_caps_aligned_alloc(16, n, MALLOC_CAP_SPIRAM);
+        if (s_stage == NULL) s_stage = heap_caps_aligned_alloc(16, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         s_stage_ready = xSemaphoreCreateBinary();
         s_stage_free = xSemaphoreCreateBinary();
         if (s_stage == NULL || s_stage_ready == NULL || s_stage_free == NULL ||
@@ -337,6 +341,6 @@ void lcd_present(const uint8_t *fb, uint32_t len)
     }
 
     xSemaphoreTake(s_stage_free, portMAX_DELAY);     /* previous frame fully handed to the DPI */
-    memcpy(s_stage, fb, (size_t)LCD_W * GAME_H * 2);
+    copy_frame(s_stage, fb, (size_t)LCD_W * GAME_H * 2);
     xSemaphoreGive(s_stage_ready);
 }

@@ -26,11 +26,11 @@ public abstract class Canvas extends Displayable {
     /* keypad mapping (numeric keypad → game actions); refined when input lands */
     public int getGameAction(int keyCode) {
         switch (keyCode) {
-            case KEY_NUM2: return UP;
-            case KEY_NUM8: return DOWN;
-            case KEY_NUM4: return LEFT;
-            case KEY_NUM6: return RIGHT;
-            case KEY_NUM5: return FIRE;
+            case KEY_NUM2: case -1: return UP;              // -1 ... -5: the Nokia joystick
+            case KEY_NUM8: case -2: return DOWN;
+            case KEY_NUM4: case -3: return LEFT;
+            case KEY_NUM6: case -4: return RIGHT;
+            case KEY_NUM5: case -5: return FIRE;
             case KEY_NUM1: return GAME_A;
             case KEY_NUM3: return GAME_B;
             case KEY_NUM7: return GAME_C;
@@ -48,7 +48,18 @@ public abstract class Canvas extends Displayable {
             default: return 0;
         }
     }
-    public String getKeyName(int keyCode) { return String.valueOf((char) keyCode); }
+    public String getKeyName(int keyCode) {
+        switch (keyCode) {
+            case -1: return "Up";
+            case -2: return "Down";
+            case -3: return "Left";
+            case -4: return "Right";
+            case -5: return "Select";
+            case -6: return "Left soft key";
+            case -7: return "Right soft key";
+            default: return String.valueOf((char) keyCode);
+        }
+    }
 
     /* overridden by the game */
     protected void keyPressed(int keyCode) {}

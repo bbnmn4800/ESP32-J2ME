@@ -24,6 +24,18 @@ static inline uint32_t vs_now(void) { return (uint32_t)esp_cpu_get_cycle_count()
 #define VS_END(id, name) do { g_vsCycles[id] += vs_now() - __vs_##name; g_vsCount[id]++; } while(0)
 #define VS_INC(id, n)   (g_vsCount[id] += (n))
 
+/* Counters on the hottest paths (allocation, native calls) are only compiled in on request:
+ * reading the cycle counter and adding 64-bit totals costs more than the work being measured. */
+#ifdef FLINT_VMSTATS_HOT
+#define VSH_BEGIN(name)     VS_BEGIN(name)
+#define VSH_END(id, name)   VS_END(id, name)
+#define VSH_INC(id, n)      VS_INC(id, n)
+#else
+#define VSH_BEGIN(name)     do { } while(0)
+#define VSH_END(id, name)   do { } while(0)
+#define VSH_INC(id, n)      do { } while(0)
+#endif
+
 void vmstats_print(const char *label);
 
 #endif /* __FLINT_VMSTATS_H */

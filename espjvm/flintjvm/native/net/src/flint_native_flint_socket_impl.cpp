@@ -207,9 +207,7 @@ jvoid NativeFlintSocketImpl_SocketAccept(FNIEnv *env, jobject obj, jobject s) {
             InetAddress *inetAddr = NativeFlintSocketImpl_CreateInetAddress(env, &addr);
             if(inetAddr == NULL) return;
             env->setObjField(env->getFieldId(s, "address"), inetAddr);
-            inetAddr->clearProtected();
             if(inetAddr->getFamily() == NET_INET6)
-                ((Inet6Address *)inetAddr)->getAddress()->clearProtected();
             env->setIntField(env->getFieldId(env->getObjField(env->getFieldId(s, "fd")), "fd"), (int32_t)hook);
             env->setIntField(env->getFieldId(s, "port"), env->getIntField(env->getFieldId(obj, "port")));
             env->setIntField(env->getFieldId(s, "localport"), env->getIntField(env->getFieldId(obj, "localport")));

@@ -9,8 +9,13 @@
 namespace FlintAPI::System {
     void reset(void);
     void *malloc(uint32_t size);
+    void *mallocFast(uint32_t size);        /* like malloc, in the fastest memory that has plenty of room */
     void *realloc(void *p, uint32_t size);
     void free(void *p);
+    void memoryInfo(uint32_t *total, uint32_t *free);      /* Runtime.totalMemory / freeMemory */
+    void *mallocPages(uint32_t size);                      /* aligned to its size (a power of two) */
+    void freePages(void *p);
+    void *mallocDma(uint32_t size);                        /* internal, aligned for DMA; never freed */
     void consoleWrite(uint8_t *utf8, uint32_t length);
     /* Typed console input -> game keys. The USB-Serial-JTAG RX is owned by the debugger
      * task, which pushes bytes that are not part of a debug frame (first byte != 0) here.
@@ -88,6 +93,8 @@ namespace FlintAPI::Thread {
     void yield(void);
     bool wait(uint32_t ms, uint32_t *notifyValue = NULL);
     void notify(ThreadHandle handle, uint32_t notifyValue);
+    bool isRunnable(ThreadHandle handle);   /* running or ready (not blocked / suspended) */
+    void pause(void);                       /* let other threads run; may return at once (collector) */
 };
 
 #ifdef FLINT_API_NET_ENABLED

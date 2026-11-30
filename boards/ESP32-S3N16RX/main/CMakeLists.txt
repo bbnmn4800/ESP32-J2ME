@@ -19,13 +19,14 @@ idf_component_register(
     SRCS "touch.c"
     SRCS "flint_native_lcd.cpp"
     SRCS "flint_native_touch.cpp"
-    SRCS "flint_native_png.cpp"
+    SRCS "../../../espjvm/j2me/flint_native_png.cpp"
     SRCS "../../../espjvm/audio/j2me_audio.c"
     SRCS "../../../espjvm/audio/flint_native_audio.cpp"
     SRCS "../../../espjvm/j2me/j2me_jar.cpp"
     SRCS "../../../espjvm/j2me/j2me_boot.cpp"
     SRCS "../../../espjvm/j2me/flint_native_pix.cpp"
     SRCS "../../../espjvm/j2me/j2me_console.cpp"
+    SRCS "../../../espjvm/j2me/j2me_cprof.cpp"
 
     SRCS ${COMMON_SRCS}
     SRCS ${FLINTJVM_SRCS}

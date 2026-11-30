@@ -7,6 +7,8 @@
  */
 #include "j2me_audio.h"
 
+#include "esp_attr.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +43,8 @@ void audio_hw_write(const int16_t *lr, int frames) { (void)lr; (void)frames; }
 /* ------------------------------------------------------------------------------------------ */
 /* Wavetables                                                                                  */
 enum { W_SINE, W_TRI, W_SAW, W_SQUARE, W_PULSE, W_ORGAN, W_BRASS, W_REED, W_COUNT, W_NONE = 255 };
-static int16_t s_wave[W_COUNT][TBL_SIZE];
+/* (big tables go to PSRAM where the board allows it: internal RAM is for compiled Java code and the screen) */
+EXT_RAM_BSS_ATTR static int16_t s_wave[W_COUNT][TBL_SIZE];
 static float   s_note_hz[128];
 
 static void build_table(int w, const float *amp, int nh, float duty)
@@ -337,7 +340,7 @@ typedef struct {
 } player_t;
 
 static voice_t   s_voice[MAX_VOICES];
-static player_t  s_pl[J2ME_AUDIO_MAX_PLAYERS];
+EXT_RAM_BSS_ATTR static player_t  s_pl[J2ME_AUDIO_MAX_PLAYERS];
 static uint32_t  s_age;
 static volatile int s_serial;
 static SemaphoreHandle_t s_mtx;
@@ -902,7 +905,7 @@ bool j2me_audio_init(void)
     j2me_audio_log(s_hw ? "[audio] output up (32 kHz)\n" : "[audio] no audio hardware - silent timing only\n");
     s_inited = true;
     /* core 0, above the Java threads (prio 1) and the touch task (prio 5, core 1) */
-    if (xTaskCreatePinnedToCore(audio_task, "j2me_audio", 6144, NULL, 6, NULL, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(audio_task, "j2me_audio", 6144, NULL, 6, NULL, 1) != pdPASS) {
         j2me_audio_log("[audio] task create FAILED\n");
         return false;
     }

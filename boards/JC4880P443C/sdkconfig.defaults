@@ -55,10 +55,22 @@ CONFIG_SPIRAM_USE_MALLOC=y
 # (esp_task_stack_is_sane_cache_disabled). The S3 board gets the same effect from FETCH_INSTRUCTIONS+RODATA.
 # Also keeps the MIPI-DSI scan-out fed during flash writes (no white flash when games save).
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
-# Route ALL malloc to PSRAM; keep a small internal reserve for DMA/ISR (same reasoning as the S3 board).
+# Route ALL malloc to PSRAM; keep a small internal reserve for DMA (the JIT needs the rest).
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
-CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=16384
 
 # Touch uses the NEW i2c_master driver; flint.io links the LEGACY one — skip the boot-time abort.
 CONFIG_TOUCH_SUPPRESS_DEPRECATE_WARN=y
 CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
+
+# The JIT writes and executes code in internal RAM (no write-xor-execute split of SRAM).
+CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT=n
+
+# L2 cache: 128 KB (the other 128 KB are worth more as JIT code / screen buffer memory), long lines
+# (sequential PSRAM streams: sprites, frame copies). Measured on games: -10 % game core load.
+CONFIG_CACHE_L2_CACHE_128KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# More internal RAM for compiled Java code: big audio tables in PSRAM, heap functions in cached memory.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y

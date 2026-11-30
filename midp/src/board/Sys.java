@@ -10,6 +10,7 @@ public final class Sys {
     /** Original path of the running game's jar (null in the launcher / built-in app). */
     public static native String gameJar();
     /** Message for the launcher from the boot code (crash, failed start), or null. */
+    public static native String runArg();        // extra word of the console's !run command, or null
     public static native String bootMessage();
     /** One entry of any jar, inflated (e.g. "META-INF/MANIFEST.MF"), or null. */
     public static native byte[] readJarEntry(String jar, String entry);

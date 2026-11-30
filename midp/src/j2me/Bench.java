@@ -33,7 +33,7 @@ public class Bench {
 
     private static long t0;
     private static void start() { t0 = System.currentTimeMillis(); }
-    private static double geo = 0;
+    private static double geo = 0, geo16 = 0;
     private static int nTests = 0;
 
     private static void done(String name, int ops) {
@@ -45,6 +45,7 @@ public class Bench {
         System.out.println("[bench] " + n + ": " + kops + " kop/s  (" + ms + " ms)");
         geo += Math.log((double) (kops > 0 ? kops : 1));
         nTests++;
+        if (nTests == 16) geo16 = geo;
         board.Sys.vmstat(name);
     }
 
@@ -139,7 +140,34 @@ public class Bench {
         }
         sink += x; done("switch", 300000);
 
-        System.out.println("[bench] score " + (int) Math.exp(geo / nTests) + "  (" + nTests + " tests, sink " + (sink & 0xFF) + ")");
+        Object[] objs = { a, b, "s", new int[1] };
+        start();                                          // 17. native call
+        for (int i = 0; i < 100000; i++) x += System.identityHashCode(objs[i & 3]) & 1;
+        sink += x; done("native call", 100000);
+
+        int[] src = new int[16], dst = new int[16];
+        start();                                          // 18. System.arraycopy (native, 16 ints)
+        for (int i = 0; i < 50000; i++) { src[i & 15] = i; System.arraycopy(src, 0, dst, 0, 16); }
+        sink += dst[5]; done("arraycopy", 50000);
+
+        java.util.Vector<Object> vec = new java.util.Vector<>();
+        start();                                          // 19. Vector (synchronized) add/get
+        for (int i = 0; i < 20000; i++) { if (vec.size() > 64) vec.removeAllElements(); vec.addElement(a); x += vec.elementAt(vec.size() - 1) == a ? 1 : 0; }
+        sink += x; done("vector", 20000);
+
+        java.util.Hashtable<Integer, Object> ht = new java.util.Hashtable<>();
+        Integer[] keys = new Integer[64];
+        for (int i = 0; i < 64; i++) keys[i] = Integer.valueOf(i);
+        start();                                          // 20. Hashtable (synchronized) put/get
+        for (int i = 0; i < 20000; i++) { ht.put(keys[i & 63], a); if (ht.get(keys[(i * 7) & 63]) != null) x++; }
+        sink += x; done("hashtable", 20000);
+
+        start();                                          // 21. instanceof + checkcast
+        for (int i = 0; i < 200000; i++) { Object o = mix[i & 1]; if (o instanceof A) x += ((A) o).v; else x -= ((Base) o).v; }
+        sink += x; done("typecheck", 200000);
+
+        System.out.println("[bench] score " + (int) Math.exp(geo16 / 16) + "  (first 16 tests, comparable)  extended "
+            + (int) Math.exp(geo / nTests) + " (" + nTests + " tests, sink " + (sink & 0xFF) + ")");
         System.out.println("[bench] done");
         while (true) { try { Thread.sleep(1000); } catch (InterruptedException e) {} }
     }

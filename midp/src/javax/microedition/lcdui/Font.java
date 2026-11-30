@@ -4,7 +4,7 @@ import java.io.FileInputStream;
 
 /* MIDP Font backed by bitmap fonts in /fonts/*.fnt on the flash FAT (generated from DejaVu Sans
  * by tools/make_fonts.py: ASCII, Latin-1, Cyrillic; s/m/l sizes, plain + bold). Glyphs are drawn
- * natively by flint.drawing (Graphics.drawString); the metrics below are read from the same
+ * natively (board.Pix.drawText); the metrics below are read from the same
  * file, so layout matches what is drawn. If a font file is missing, metrics fall back to fixed
  * values and text is simply not drawn. */
 public final class Font {
@@ -15,9 +15,8 @@ public final class Font {
 
     /* ---- one loaded .fnt file ---- */
     static final class Face {
-        final flint.drawing.Font nativeFont;    // null if the file is missing
         final int line, baseline, stdW;
-        private final byte[] data;
+        final byte[] data;                      // the .fnt file, null if it is missing
         private final byte[] widths = new byte[0x530];   // direct table for U+0000..U+052F (0 = absent)
         private final int count;
 
@@ -28,10 +27,8 @@ public final class Font {
                 d = in.readAllBytes();
                 in.close();
             } catch (Exception e) { d = null; }
-            flint.drawing.Font nf = null;
             int ln = fallbackLine, n = 0;
             if (d != null && d.length > 8) {
-                try { nf = new flint.drawing.Font(new java.io.ByteArrayInputStream(d)); } catch (Exception e) { nf = null; }
                 int h = u32(d, 0);
                 n = h & 0xFFFF;
                 ln = (h >>> 24) & 0xFF;
@@ -41,7 +38,7 @@ public final class Font {
                     if (cp < widths.length) widths[cp] = d[o + 4];
                 }
             }
-            data = d; count = n; nativeFont = nf; line = ln;
+            data = d; count = n; line = ln;
             int a = width('a');
             stdW = a > 0 ? a : ln / 2;
             /* baseline = bottom of 'H' */
@@ -135,9 +132,8 @@ public final class Font {
     }
     public int stringWidth(String s) { return s == null ? 0 : substringWidth(s, 0, s.length()); }
     public int substringWidth(String s, int off, int len) {
+        if (off < 0 || len < 0 || off + len > s.length()) throw new StringIndexOutOfBoundsException();
         Face g = glyphs();
-        int w = 0;
-        for (int i = 0; i < len; i++) w += g.advance(s.charAt(off + i));
-        return w;
+        return g.data != null ? board.Pix.textWidth(g.data, s, off, len) : len * (g.stdW + 1);
     }
 }

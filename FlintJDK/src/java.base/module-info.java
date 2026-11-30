@@ -8,5 +8,6 @@ module java.base {
     exports java.util.function;
     exports java.lang.invoke;
     exports java.lang.reflect;
+    exports java.lang.ref;
     exports java.lang.annotation;
 }

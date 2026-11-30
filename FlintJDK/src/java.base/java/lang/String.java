@@ -2,7 +2,6 @@ package java.lang;
 
 import java.util.Objects;
 import java.lang.annotation.Native;
-import jdk.internal.util.ArraysSupport;
 import jdk.internal.vm.annotation.ForceInline;
 
 public final class String implements Comparable<String>, CharSequence {
@@ -14,68 +13,12 @@ public final class String implements Comparable<String>, CharSequence {
     @Native static final byte LATIN1 = 0;
     @Native static final byte UTF16  = 1;
 
-    private static boolean isLatin1(byte[] utf8Value, int offset, int count) {
-        count += offset;
-        while(offset < count) {
-            byte b = utf8Value[offset];
-            if(b < 0) {
-                int byteCount = getUtf8ByteCount(b);
-                int code = utf8Decode(utf8Value, offset, byteCount);
-                if(code > 255)
-                    return false;
-                offset += byteCount;
-            }
-            else
-                offset++;
-        }
-        return true;
-    }
+    /* Implemented in flint_native_string.cpp. pack: chars as Latin-1 bytes when they all fit, else
+     * UTF-16LE (the length tells which). Strings that fit are always Latin-1, so equal strings have
+     * equal coders. */
+    private static native byte[] pack(char[] value, int offset, int count);
 
-    private static boolean isLatin1(char[] utf8Value, int offset, int count) {
-        count += offset;
-        for(; offset < count; offset++)
-            if(utf8Value[offset] > 255)
-                return false;
-        return true;
-    }
-
-    private static int getUtf8ByteCount(byte b) {
-        if(b > 0)
-            return 1;
-        if((b & 0xE0) == 0xC0)
-            return 2;
-        else if((b & 0xF0) == 0xE0)
-            return 3;
-        else if((b & 0xF8) == 0xF0)
-            return 4;
-        else if((b & 0xFC) == 0xF8)
-            return 5;
-        else
-            return 6;
-    }
-
-    private static int utf8Decode(byte[] utf8Value, int offset, int byteCount) {
-        if(byteCount == 1)
-            return utf8Value[offset];
-        byte b = utf8Value[offset];
-        int code = b & (0xFF >> (byteCount + 1));
-        while(--byteCount > 0) {
-            offset++;
-            code <<= 6;
-            code |= utf8Value[offset] & 0x3F;
-        }
-        return code;
-    }
-
-    private static int getUtf8StrLength(byte[] utf8, int offset, int count) {
-        int len = 0;
-        count += offset;
-        while(offset < count) {
-            offset += getUtf8ByteCount(utf8[offset]);
-            len++;
-        }
-        return len;
-    }
+    private static native String fromUtf8(byte[] bytes, int offset, int count);
 
     public String() {
         value = "".value;
@@ -92,14 +35,8 @@ public final class String implements Comparable<String>, CharSequence {
     }
 
     public String(char[] value, int offset, int count) {
-        boolean isLatin1 = isLatin1(value, offset, count);
-        byte[] buff = isLatin1 ? new byte[count] : new byte[count << 1];
-        if(isLatin1) for(int i = 0; i < count; i++)
-            buff[i] = (byte)value[i + offset];
-        else for(int i = 0; i < count; i++)
-            StringUTF16.putChar(buff, i, value[i + offset]);
-        this.value = buff;
-        this.coder = isLatin1 ? (byte)0 : (byte)1;
+        this.value = pack(value, offset, count);
+        this.coder = (this.value.length == count) ? LATIN1 : UTF16;
     }
 
     String(byte[] value, byte coder) {
@@ -121,27 +58,7 @@ public final class String implements Comparable<String>, CharSequence {
     }
 
     public String(byte[] utf8Value, int offset, int count) {
-        boolean isLatin1 = isLatin1(utf8Value, offset, count);
-        int length = getUtf8StrLength(utf8Value, offset, count);
-        byte[] buff = isLatin1 ? new byte[length] : new byte[length << 1];
-        if(isLatin1) {
-            for(int i = 0; i < length; i++) {
-                byte b = utf8Value[offset];
-                int byteCount = getUtf8ByteCount(b);
-                int code = utf8Decode(utf8Value, offset, byteCount);
-                buff[i] = (byte)code;
-                offset += byteCount;
-            }
-        }
-        else for(int i = 0; i < length; i++) {
-            byte b = utf8Value[offset];
-            int byteCount = getUtf8ByteCount(b);
-            int code = utf8Decode(utf8Value, offset, byteCount);
-            StringUTF16.putChar(buff, i, (char)code);
-            offset += byteCount;
-        }
-        this.value = buff;
-        this.coder = isLatin1 ? (byte)0 : (byte)1;
+        this(fromUtf8(utf8Value, offset, count));
     }
 
     /* Charset-named byte decode. Diamond Rush decodes /lang.f as "ISO-8859-1";
@@ -224,42 +141,14 @@ public final class String implements Comparable<String>, CharSequence {
     }
 
     @Override
-    public char charAt(int index) {
-        if(coder == LATIN1)
-            return (char)(value[index] & 0xFF);
-        return StringUTF16.charAt(value, index);
-    }
+    public native char charAt(int index);
 
     @Override
     public boolean isEmpty() {
         return value.length == 0;
     }
 
-    public boolean startsWith(String prefix, int toffset) {
-        if(toffset < 0 || toffset > length() - prefix.length())
-            return false;
-        byte ta[] = value;
-        byte pa[] = prefix.value;
-        int po = 0;
-        int pc = pa.length;
-        byte coder = this.coder;
-        if(coder == prefix.coder) {
-            int to = (coder == LATIN1) ? toffset : toffset << 1;
-            while(po < pc) {
-                if(ta[to++] != pa[po++])
-                    return false;
-            }
-        }
-        else {
-            if(coder == LATIN1)
-                return false;
-            while(po < pc) {
-                if(StringUTF16.charAt(ta, toffset++) != (pa[po++] & 0xff))
-                    return false;
-            }
-        }
-        return true;
-    }
+    public native boolean startsWith(String prefix, int toffset);
 
     public boolean startsWith(String prefix) {
         return startsWith(prefix, 0);
@@ -277,91 +166,29 @@ public final class String implements Comparable<String>, CharSequence {
         return indexOf(ch, 0);
     }
 
-    public int indexOf(int ch, int fromIndex) {
-        return (coder == LATIN1) ? StringLatin1.indexOf(value, ch, fromIndex) : StringUTF16.indexOf(value, ch, fromIndex);
-    }
+    public native int indexOf(int ch, int fromIndex);
 
     public int indexOf(String str) {
         return indexOf(str, 0);
     }
 
-    public int indexOf(String str, int fromIndex) {
-        byte coder = this.coder;
-        if(coder == str.coder)
-            return (coder == LATIN1) ? StringLatin1.indexOf(value, str.value, fromIndex) : StringUTF16.indexOf(value, str.value, fromIndex);
-        if(coder == LATIN1)
-            return -1;
-        return StringUTF16.indexOfLatin1(value, str.value, fromIndex);
-    }
+    public native int indexOf(String str, int fromIndex);
 
     public int lastIndexOf(int ch) {
         return lastIndexOf(ch, length() - 1);
     }
 
-    public int lastIndexOf(int ch, int fromIndex) {
-        if(coder == LATIN1)
-            return StringLatin1.lastIndexOf(value, ch, fromIndex);
-        return StringUTF16.lastIndexOf(value, ch, fromIndex);
-    }
+    public native int lastIndexOf(int ch, int fromIndex);
 
     public int lastIndexOf(String str) {
-        return lastIndexOf(str, length() - 1);
+        return lastIndexOf(str, length());
     }
 
-    public int lastIndexOf(String str, int fromIndex) {
-        byte coder = this.coder;
-        if(coder == str.coder) {
-            if(coder == LATIN1)
-                return StringLatin1.lastIndexOf(value, str.value, fromIndex);
-            return StringUTF16.lastIndexOf(value, str.value, fromIndex);
-        }
-        if(coder == LATIN1)
-            return -1;
-        return StringUTF16.lastIndexOfLatin1(value, str.value, fromIndex);
-    }
+    public native int lastIndexOf(String str, int fromIndex);
 
-    public String concat(String str) {
-        if(str.isEmpty())
-            return this;
-        byte coder = this.coder;
-        int len1 = length();
-        int len2 = str.length();
-        byte[] value1 = this.value;
-        byte[] value2 = str.value;
-        if((coder == UTF16) || (str.coder == UTF16)) {
-            byte[] buff = new byte[(len1 + len2) << 1];
-            if(coder == LATIN1) {
-                for(int i = 0; i < len1; i++)
-                    StringUTF16.putChar(buff, i, (char)(value1[i] & 0xFF));
-            }
-            else for(int i = 0; i < len1; i++)
-                StringUTF16.putChar(buff, i, StringUTF16.charAt(value1, i));
-            if(str.coder == LATIN1) {
-                for(int i = 0; i < len2; i++)
-                    StringUTF16.putChar(buff, i + len1, (char)(value2[i] & 0xFF));
-            }
-            else for(int i = 0; i < len2; i++)
-                StringUTF16.putChar(buff, i + len1, StringUTF16.charAt(value2, i));
-            return new String(buff, 0, buff.length, (byte)1);
-        }
-        else {
-            byte[] buff = new byte[len1 + len2];
-            for(int i = 0; i < len1; i++)
-                buff[i] = value1[i];
-            for(int i = 0; i < len2; i++)
-                buff[i + len1] = value2[i];
-            return new String(buff, 0, buff.length, (byte)0);
-        }
-    }
+    public native String concat(String str);
 
-    public String replace(char oldChar, char newChar) {
-        if(oldChar != newChar) {
-            String ret = (coder == LATIN1) ? StringLatin1.replace(value, oldChar, newChar) : StringUTF16.replace(value, oldChar, newChar);
-            if(ret != null)
-                return ret;
-        }
-        return this;
-    }
+    public native String replace(char oldChar, char newChar);
 
     public String replace(CharSequence target, CharSequence replacement) {
         String targetStr = target.toString();
@@ -382,19 +209,14 @@ public final class String implements Comparable<String>, CharSequence {
                 startIndex = index + targetLength;
                 index = indexOf(targetStr, startIndex);
             }
-            if(index >= 0)
-                sb.append(substring(startIndex, index));
+            if(startIndex < length())
+                sb.append(substring(startIndex));
             return sb.toString();
         }
         return this;
     }
 
-    public void getChars(int srcBegin, int srcEnd, char[] dst, int dstBegin) {
-        if(coder == LATIN1)
-            StringLatin1.getChars(value, srcBegin, srcEnd, dst, dstBegin);
-        else
-            StringUTF16.getChars(value, srcBegin, srcEnd, dst, dstBegin);
-    }
+    public native void getChars(int srcBegin, int srcEnd, char[] dst, int dstBegin);
 
     void getBytes(byte[] dst, int dstBegin, byte coder) {
         if(this.coder == coder)
@@ -429,76 +251,13 @@ public final class String implements Comparable<String>, CharSequence {
         }
     }
 
-    public byte[] getBytes() {
-        int len = length();
-        int coder = this.coder;
-        int retLen = 0, idx = 0;
-        byte[] value = this.value;
-        if(coder == LATIN1) {
-            for(int i = 0; i < len; i++)
-                retLen += value[i] > 0 ? 1 : 2;
-            byte[] ret = new byte[retLen];
-            for(int i = 0; i < len; i++)
-                idx += utf8EncodeOneChar((char)(value[i] & 0xFF), ret, idx);
-            return ret;
-        }
-        else {
-            for(int i = 0; i < len; i++) {
-                char c = StringUTF16.charAt(value, i);
-                retLen += c < 0x80 ? 1 : (c < 0x0800 ? 2 : 3);
-            }
-            byte[] ret = new byte[retLen];
-            for(int i = 0; i < len; i++)
-                idx += utf8EncodeOneChar(StringUTF16.charAt(value, i), ret, idx);
-            return ret;
-        }
-    }
-
-    private static int utf8EncodeOneChar(char c, byte[] buff, int index) {
-        if(c < 0x80) {
-            buff[index] = (byte)c;
-            return 1;
-        }
-        else if(c < 0x0800) {
-            buff[index] = (byte)(0xC0 | (c >> 6));
-            buff[index + 1] = (byte)(0x80 | (c & 0x3F));
-            return 2;
-        }
-        else {
-            buff[index] = (byte)(0xE0 | (c >> 12));
-            buff[index + 1] = (byte)(0x80 | ((c >> 6) & 0x3F));
-            buff[index + 2] = (byte)(0x80 | (c & 0x3F));
-            return 3;
-        }
-    }
+    public native byte[] getBytes();
 
     public String substring(int beginIndex) {
         return substring(beginIndex, length());
     }
 
-    public String substring(int beginIndex, int endIndex) {
-        byte[] val = value;
-        int length = val.length >>> coder;
-        if(beginIndex == 0 && endIndex == length)
-            return this;
-        int subLen = endIndex - beginIndex;
-        if(coder == LATIN1)
-            return new String(val, beginIndex, subLen, (byte)0);
-        boolean isLatin1 = true;
-        for(int i = beginIndex; i < endIndex; i++) {
-            if(StringUTF16.charAt(val, i) > 255) {
-                isLatin1 = false;
-                break;
-            }
-        }
-        if(isLatin1) {
-            byte[] buff = new byte[subLen];
-            for(int i = beginIndex; i < endIndex; i++)
-                buff[i] = val[i << 1];
-            return new String(buff, (byte)0);
-        }
-        return new String(val, beginIndex << 1, subLen << 1, (byte)1);
-    }
+    public native String substring(int beginIndex, int endIndex);
 
     @Override
     public CharSequence subSequence(int beginIndex, int endIndex) {
@@ -575,26 +334,11 @@ public final class String implements Comparable<String>, CharSequence {
         return join("", "", delim, elems, size);
     }
 
-    public String toLowerCase() {
-        String ret = (coder == LATIN1) ? StringLatin1.toLowerCase(value) : StringUTF16.toLowerCase(value);
-        if(ret == null)
-            return this;
-        return ret;
-    }
+    public native String toLowerCase();
 
-    public String toUpperCase() {
-        String ret = (coder == LATIN1) ? StringLatin1.toUpperCase(value) : StringUTF16.toUpperCase(value);
-        if(ret == null)
-            return this;
-        return ret;
-    }
+    public native String toUpperCase();
 
-    public String trim() {
-        String ret = (coder == LATIN1) ? StringLatin1.trim(value) : StringUTF16.trim(value);
-        if(ret == null)
-            return this;
-        return ret;
-    }
+    public native String trim();
 
     public String translateEscapes() {
         if(isEmpty())
@@ -660,9 +404,7 @@ public final class String implements Comparable<String>, CharSequence {
         return new String(chars, 0, to);
     }
 
-    public char[] toCharArray() {
-        return (coder == LATIN1) ? StringLatin1.toChars(value) : StringUTF16.toChars(value);
-    }
+    public native char[] toCharArray();
 
     public static String valueOf(Object obj) {
         return (obj == null) ? "null" : obj.toString();
@@ -689,27 +431,13 @@ public final class String implements Comparable<String>, CharSequence {
         return b ? "true" : "false";
     }
 
-    public static String valueOf(char c) {
-        if(c < 256) {
-            byte[] buff = new byte[1];
-            buff[0] = (byte)c;
-            return new String(buff, (byte)0);
-        }
-        else {
-            byte[] buff = new byte[2];
-            buff[0] = (byte)c;
-            buff[1] = (byte)(c >>> 8);
-            return new String(buff, (byte)0);
-        }
-    }
+    public static native String valueOf(char c);
 
     public static String valueOf(int i) {
-        return Integer.toString(i);
+        return valueOf((long)i);
     }
 
-    public static String valueOf(long l) {
-        return Long.toString(l);
-    }
+    public static native String valueOf(long l);
 
     public static String valueOf(float f) {
         return Float.toString(f);
@@ -741,106 +469,22 @@ public final class String implements Comparable<String>, CharSequence {
         return this;
     }
 
-    public boolean equals(Object anObject) {
-        if(this == anObject)
-            return true;
-        if((anObject instanceof String aString) && (this.coder == aString.coder))
-            return StringLatin1.equals(value, aString.value);
-        return false;
-    }
+    @Override
+    public native boolean equals(Object anObject);
 
-    public boolean equalsIgnoreCase(String anotherString) {
-        if(this == anotherString)
-            return true;
-        byte coder = this.coder;
-        if(coder == anotherString.coder) {
-            if(coder == LATIN1)
-                return StringLatin1.equalsIgnoreCase(value, anotherString.value);
-            return StringUTF16.equalsIgnoreCase(value, anotherString.value);
-        }
-        return false;
-    }
+    public native boolean equalsIgnoreCase(String anotherString);
 
     @Override
-    public int compareTo(String anotherString) {
-        byte[] v1 = value;
-        byte[] v2 = anotherString.value;
-        byte coder = this.coder;
-        if(coder == anotherString.coder)
-            return coder == LATIN1 ? StringLatin1.compareTo(v1, v2) : StringUTF16.compareTo(v1, v2);
-        return coder == LATIN1 ? StringLatin1.compareToUTF16(v1, v2) : StringUTF16.compareToLatin1(v1, v2);
-    }
+    public native int compareTo(String anotherString);
 
-    public int compareToIgnoreCase(String str) {
-        byte[] v1 = this.value;
-        byte[] v2 = str.value;
-        byte coder = this.coder();
-        if(coder == str.coder())
-            return coder == LATIN1 ? StringLatin1.compareToCI(v1, v2) : StringUTF16.compareToCI(v1, v2);
-        return coder == LATIN1 ? StringLatin1.compareToCI_UTF16(v1, v2) : StringUTF16.compareToCI_Latin1(v1, v2);
-    }
+    public native int compareToIgnoreCase(String str);
 
     public boolean regionMatches(int toffset, String other, int ooffset, int len) {
-        if((ooffset < 0) || (toffset < 0) || (toffset > (long)length() - len) || (ooffset > (long)other.length() - len))
-            return false;
-        if(len <= 0)
-           return true;
-        byte[] tv = value;
-        byte[] ov = other.value;
-        byte coder = coder();
-        if(coder == other.coder()) {
-            if(coder == UTF16) {
-                toffset <<= UTF16;
-                ooffset <<= UTF16;
-                len <<= UTF16;
-            }
-            return ArraysSupport.mismatch(tv, toffset, ov, ooffset, len) < 0;
-        }
-        else {
-            if(coder == LATIN1) {
-                while(len-- > 0) {
-                    if((char)(tv[toffset++] & 0xFF) != StringUTF16.charAt(ov, ooffset++))
-                        return false;
-                }
-            }
-            else {
-                while(len-- > 0) {
-                    if(StringUTF16.charAt(tv, toffset++) != (char)(ov[ooffset++] & 0xFF))
-                        return false;
-                }
-            }
-        }
-        return true;
+        return regionMatches(false, toffset, other, ooffset, len);
     }
 
-    public boolean regionMatches(boolean ignoreCase, int toffset, String other, int ooffset, int len) {
-        if(!ignoreCase)
-            return regionMatches(toffset, other, ooffset, len);
-        if((ooffset < 0) || (toffset < 0) || (toffset > (long)length() - len) || (ooffset > (long)other.length() - len))
-            return false;
-        byte[] tv = value;
-        byte[] ov = other.value;
-        byte coder = coder();
-        if(coder == other.coder()) {
-            if(coder == LATIN1)
-                return StringLatin1.regionMatchesCI(tv, toffset, ov, ooffset, len);
-            return StringUTF16.regionMatchesCI(tv, toffset, ov, ooffset, len);
-        }
-        if(coder == LATIN1)
-            return StringLatin1.regionMatchesCI_UTF16(tv, toffset, ov, ooffset, len);
-        return StringUTF16.regionMatchesCI_Latin1(tv, toffset, ov, ooffset, len);
-    }
+    public native boolean regionMatches(boolean ignoreCase, int toffset, String other, int ooffset, int len);
 
     @Override
-    public int hashCode() {
-        int h = hash;
-        if(h == 0 && !hashIsZero) {
-            h = (coder == LATIN1) ? StringLatin1.hashCode(value) : StringUTF16.hashCode(value);
-            if(h == 0)
-                hashIsZero = true;
-            else
-                hash = h;
-        }
-        return h;
-    }
+    public native int hashCode();
 }

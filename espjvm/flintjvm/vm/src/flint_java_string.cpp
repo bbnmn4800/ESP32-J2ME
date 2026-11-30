@@ -1,5 +1,6 @@
 
 #include "stdio.h"
+#include <string.h>
 #include "flint.h"
 #include "flint_utf8.h"
 #include "flint_java_string.h"
@@ -19,11 +20,11 @@ static bool IsLatin1(const char *utf8) {
     return true;
 }
 
-bool JString::setUtf8(Flint *flint, FExec *ctx, const char *utf8) {
+bool JString::setUtf8(Flint *flint, FExec *ctx, const char *utf8, bool permanent) {
     uint32_t index = 0;
     uint8_t coder = IsLatin1(utf8) ? 0 : 1;
     uint32_t strLen = Utf8StrLen(utf8);
-    JByteArray *value = (JByteArray *)flint->newArray(ctx, flint->findClass(ctx, "[B"), strLen << coder);
+    JByteArray *value = (JByteArray *)flint->newArray(ctx, flint->getByteArrayClass(ctx), strLen << coder, permanent ? Flint::ALLOC_PERMANENT : Flint::ALLOC_NATIVE);
     if(value == NULL) return false;
     uint8_t *valueData = (uint8_t *)value->getData();
     if(coder == 0) while(*utf8) {
@@ -46,15 +47,67 @@ bool JString::setUtf8(Flint *flint, FExec *ctx, const char *utf8) {
     return true;
 }
 
+/* Exception messages use a handful of formats; newlib's vsnprintf takes ten times as long and has to run
+ * twice. Returns the length, or -1: something else is needed (or the buffer is too small). */
+static int32_t quickFormat(char *out, int32_t cap, const char *f, va_list args) {
+    int32_t n = 0;
+    va_list ap;
+    va_copy(ap, args);
+    while(*f) {
+        if(*f != '%') {
+            if(n >= cap) goto give_up;
+            out[n++] = *f++;
+            continue;
+        }
+        f++;
+        int32_t limit = INT32_MAX;
+        if(f[0] == '.' && f[1] == '*') { limit = va_arg(ap, int); f += 2; }
+        if(*f == 'l') f++;
+        switch(*f++) {
+            case '%': if(n >= cap) goto give_up; out[n++] = '%'; break;
+            case 'c': if(n >= cap) goto give_up; out[n++] = (char)va_arg(ap, int); break;
+            case 's': {
+                const char *s = va_arg(ap, const char *);
+                if(s == NULL) goto give_up;
+                for(; *s && limit > 0; limit--) { if(n >= cap) goto give_up; out[n++] = *s++; }
+                break;
+            }
+            case 'd': case 'u': {
+                int32_t v = va_arg(ap, int32_t);
+                uint32_t u = (uint32_t)v;
+                char tmp[12];
+                int32_t k = 0;
+                if(f[-1] == 'd' && v < 0) { u = 0u - u; if(n >= cap) goto give_up; out[n++] = '-'; }
+                do { tmp[k++] = (char)('0' + u % 10); u /= 10; } while(u);
+                if(n + k > cap) goto give_up;
+                while(k) out[n++] = tmp[--k];
+                break;
+            }
+            default: goto give_up;
+        }
+    }
+    va_end(ap);
+    return n;
+give_up:
+    va_end(ap);
+    return -1;
+}
+
 bool JString::setAscii(Flint *flint, FExec *ctx, const char *format, va_list args) {
-    int32_t strLen = vsnprintf(NULL, 0, format, args);
-    JByteArray *value = (JByteArray *)flint->newArray(ctx, flint->findClass(ctx, "[B"), strLen);
+    char buff[128];
+    int32_t strLen = quickFormat(buff, sizeof(buff), format, args);
+    bool quick = strLen >= 0;
+    if(!quick) strLen = vsnprintf(NULL, 0, format, args);
+    JByteArray *value = (JByteArray *)flint->newArray(ctx, flint->getByteArrayClass(ctx), strLen);
     if(value == NULL) return false;
     char *data = (char *)value->getData();
-    /* print starts from data - 1 to workaround losing the last character when buffer size equals the length of the string to print */
-    vsnprintf(data - 1, strLen + 1, format, args);
-    for(int32_t i = strLen - 1; i >= 0; i--) data[i] = data[i - 1];
-    data[-1] = 0;
+    if(quick) memcpy(data, buff, strLen);
+    else {
+        /* print starts from data - 1 to workaround losing the last character when buffer size equals the length of the string to print */
+        vsnprintf(data - 1, strLen + 1, format, args);
+        for(int32_t i = strLen - 1; i >= 0; i--) data[i] = data[i - 1];
+        data[-1] = 0;
+    }
     setValue(value);
     setCoder(0);
     setHash(0);

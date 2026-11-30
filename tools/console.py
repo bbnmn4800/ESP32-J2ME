@@ -145,9 +145,9 @@ class Console:
             w = h = n = None
             parts = {}
             for line in self.lines(20):
-                m = re.match(r"#SHOT (\d+) (\d+) (\d+)", line)
+                m = re.match(r"#SHOT (\d+) (\d+) (\d+) (\d+)", line)
                 if m:
-                    w, h, n = map(int, m.groups())
+                    w, h, n, native = map(int, m.groups())
                     parts = {}
                     continue
                 if line.startswith("#S ") and w:
@@ -165,22 +165,24 @@ class Console:
             if w and n and len(parts) * 96 >= n - 95:
                 raw = b"".join(parts.get(i, b"\0" * 96) for i in range((n + 95) // 96))[:n]
                 missing = (n + 95) // 96 - len(parts)
-                write_png(path, w, h, raw)
+                write_png(path, w, h, raw, native)
                 print(f"[console.py] screenshot {w}x{h} -> {path}" + (f" ({missing} lines lost)" if missing else ""))
                 return True
         print("!! screenshot failed", file=sys.stderr)
         return False
 
 
-def write_png(path, w, h, raw):
-    """raw: RGB565, big-endian, B in the high bits (Flint's layout)."""
+def write_png(path, w, h, raw, native):
+    """raw: RGB565 little-endian (native) or BGR565 big-endian, see espjvm/j2me/pix565.h."""
     rows = []
     for y in range(h):
         row = bytearray(b"\0")
         for x in range(w):
             i = 2 * (y * w + x)
-            v = (raw[i] << 8) | raw[i + 1]
+            v = (raw[i + 1] << 8) | raw[i] if native else (raw[i] << 8) | raw[i + 1]
             b5, g6, r5 = v >> 11, (v >> 5) & 63, v & 31
+            if native:
+                r5, b5 = b5, r5
             row += bytes(((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)))
         rows.append(bytes(row))
 

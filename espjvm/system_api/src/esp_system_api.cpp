@@ -9,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_rom_sys.h"
+#include "esp_memory_utils.h"
 #include <string.h>
 
 /* ------------------------------------------------------------------------------------------ */
@@ -90,6 +91,20 @@ void *FlintAPI::System::malloc(uint32_t size) {
     return NULL;
 }
 
+/* Internal RAM if at least INTERNAL_RESERVE stays free, otherwise wherever malloc() puts it. */
+#define INTERNAL_RESERVE (200u * 1024u)
+void *FlintAPI::System::mallocFast(uint32_t size) {
+    uint32_t total = size + POOL_HDR;
+    if(total <= POOL_MAX || heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < total + INTERNAL_RESERVE) return FlintAPI::System::malloc(size);
+    uint8_t *raw = (uint8_t *)heap_caps_malloc(total + 16, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if(raw == NULL) return FlintAPI::System::malloc(size);
+    uint8_t *p = (uint8_t *)(((uintptr_t)raw + POOL_HDR + 4 + 7) & ~(uintptr_t)7);
+    PoolHdr *h = (PoolHdr *)(p - POOL_HDR);
+    h->cls = POOL_LARGE; h->magic = POOL_MAGIC; h->info = size;
+    *(uint32_t *)(p - POOL_HDR - 4) = (uint32_t)(p - raw);
+    return p;
+}
+
 void FlintAPI::System::free(void *p) {
     if(p == NULL) return;
     PoolHdr *h = (PoolHdr *)((uint8_t *)p - POOL_HDR);
@@ -114,6 +129,28 @@ void *FlintAPI::System::realloc(void *p, uint32_t size) {
     memcpy(n, p, old < size ? old : size);
     FlintAPI::System::free(p);
     return n;
+}
+
+/* Chunks of the object heap. */
+void *FlintAPI::System::mallocPages(uint32_t size) {
+#if CONFIG_SPIRAM
+    void *p = heap_caps_aligned_alloc(size, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(p != NULL) return p;
+#endif
+    return heap_caps_aligned_alloc(size, size, MALLOC_CAP_8BIT);
+}
+
+void *FlintAPI::System::mallocDma(uint32_t size) {
+    return heap_caps_aligned_alloc(128, size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+void FlintAPI::System::freePages(void *p) {
+    heap_caps_free(p);
+}
+
+void FlintAPI::System::memoryInfo(uint32_t *total, uint32_t *free) {
+    *total = heap_caps_get_total_size(MALLOC_CAP_DEFAULT);
+    *free = heap_caps_get_free_size(MALLOC_CAP_DEFAULT);
 }
 
 void FlintAPI::System::consoleWrite(uint8_t *utf8, uint32_t length) {

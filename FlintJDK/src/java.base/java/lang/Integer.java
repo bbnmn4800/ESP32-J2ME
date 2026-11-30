@@ -81,10 +81,7 @@ public final class Integer extends Number implements Comparable<Integer> {
     }
 
     public static String toString(int i) {
-        int size = stringSize(i);
-        byte[] buf = new byte[size];
-        getChars(i, size, buf);
-        return new String(buf, (byte)0);
+        return String.valueOf((long)i);
     }
 
     public static String toUnsignedString(int i) {

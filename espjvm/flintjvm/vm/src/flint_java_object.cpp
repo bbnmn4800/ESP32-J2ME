@@ -7,23 +7,16 @@
 #include "flint_class_loader.h"
 #include "flint_field_info.h"
 
-JObject::JObject(uint32_t size, JClass *type) :
-ListNode(),
-size(size), prot(0x02), type(type), monitorCount(0), ownId(0) {
-
-}
-
 const char *JObject::getTypeName(void) const {
     if(type == NULL)
         return "java/lang/Class";
     return type->getTypeName();
 }
 
-bool JObject::initFields(Flint *flint, FExec *ctx, ClassLoader *loader) {
-    FieldsData *field = (FieldsData *)data;
-    new (field)FieldsData();
+ClassLoader *JObject::layoutOfClass = NULL;
 
-    return field->init(flint, ctx, loader, false);
+ClassLoader *JObject::layout(void) const {
+    return (type != NULL) ? type->getClassLoader() : layoutOfClass;
 }
 
 static void throwNoSuchFieldError(FExec *ctx, const char *clsName, const char *name) {
@@ -55,48 +48,60 @@ static const FieldInfo *ResolveDeclaredField(FExec *ctx, ConstField *field) {
 }
 
 FieldValue *JObject::getField(FExec *ctx, ConstField *field) const {
-    FieldValue *ret;
-    const FieldInfo *declared = (!field->isResolved() && ctx != NULL && !ctx->hasException())
-                                ? ResolveDeclaredField(ctx, field) : NULL;
-    if(declared != NULL) ret = ((FieldsData *)data)->getField(field, declared);
-    else ret = ((FieldsData *)data)->getField(field);
-    if(ret == NULL && ctx != NULL)
-        throwNoSuchFieldError(ctx, field->className, field->nameAndType->name);
-    return ret;
+    if(!field->isResolved()) {
+        /* A subclass field that hides a superclass field with the same name and type has its own slot:
+         * look for the declaration the reference resolves to, by name only if that fails. */
+        const FieldInfo *declared = (ctx != NULL && !ctx->hasException()) ? ResolveDeclaredField(ctx, field) : NULL;
+        ClassLoader *ld = layout();
+        for(uint16_t i = 0; i < ld->instCount; i++) {
+            const FieldInfo *fi = ld->instFields[i];
+            if(fi == NULL) continue;
+            if(declared != NULL ? (fi == declared)
+                                : (fi->hash == field->nameAndType->hash && strcmp(fi->name, field->nameAndType->name) == 0 &&
+                                   strcmp(fi->desc, field->nameAndType->desc) == 0)) {
+                field->fieldIndex = i | 0x80000000;
+                break;
+            }
+        }
+        if(!field->isResolved()) {
+            if(ctx != NULL) throwNoSuchFieldError(ctx, field->className, field->nameAndType->name);
+            return NULL;
+        }
+    }
+    return getFieldByIndex(field->slot());
 }
 
 FieldValue *JObject::getField(FExec *ctx, const char *name) const {
-    FieldValue *ret = ((FieldsData *)data)->getField(name);
-    if(ret == NULL && ctx != NULL)
-        throwNoSuchFieldError(ctx, getTypeName(), name);
-    return ret;
+    ClassLoader *ld = layout();
+    uint16_t hash = Hash(name);
+    for(uint16_t i = 0; i < ld->instCount; i++) {
+        const FieldInfo *fi = ld->instFields[i];
+        if(fi != NULL && hash == (uint16_t)fi->hash && strcmp(name, fi->name) == 0) return getFieldByIndex(i);
+    }
+    if(ctx != NULL) throwNoSuchFieldError(ctx, getTypeName(), name);
+    return NULL;
 }
 
-FieldValue *JObject::getFieldByIndex(uint32_t index) const {
-    return ((FieldsData *)data)->getFieldByIndex(index);
+const FieldInfo *JObject::getFieldInfo(const char *name) const {
+    ClassLoader *ld = layout();
+    uint16_t hash = Hash(name);
+    for(uint16_t i = 0; i < ld->instCount; i++) {
+        const FieldInfo *fi = ld->instFields[i];
+        if(fi != NULL && hash == (uint16_t)fi->hash && strcmp(name, fi->name) == 0) return fi;
+    }
+    return NULL;
+}
+
+uint32_t JObject::byteSize(void) const {
+    if(type != NULL && type->gcKind() != JClass::GC_OBJECT) return size * type->componentSize();
+    return layout()->instCount * sizeof(FieldValue);
 }
 
 void JObject::clearData(void) {
-    memset(data, 0, size);
+    memset(data, 0, byteSize());
 }
 
 bool JObject::isArray(void) const {
     return (type != NULL && type->isArray());
 }
 
-void JObject::clearProtected(void) {
-    prot = 0;
-}
-
-void JObject::setProtected(void) {
-    prot = 1;
-}
-
-uint8_t JObject::getProtected(void) const {
-    return prot;
-}
-
-void JObject::destroy(Flint *flint) {
-    if(type == NULL || type->isArray() == false)
-        ((FieldsData *)data)->destroy(flint);
-}

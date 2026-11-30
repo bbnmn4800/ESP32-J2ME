@@ -6,11 +6,15 @@
 #include "flint_common.h"
 #include "flint_default_conf.h"
 #include "flint_class_loader.h"
-#include "flint_zip_file_reader.h"
+#include "flint_jar.h"
 
 #define FLAG_HAS_STATIC_FIELD   0x01
 #define FLAG_HAS_CLINIT         0x02
 #define FLAG_STATIC_INIT        0x08
+#define FLAG_STATIC_FAILED      0x10
+
+/* Pool entries are read without the VM lock: the resolved value must be visible before the tag. */
+#define PUBLISH()               __atomic_thread_fence(__ATOMIC_RELEASE)
 
 typedef struct {
     ConstPoolTag tag;
@@ -18,26 +22,22 @@ typedef struct {
     JClass *cls;
 } ConstClass;
 
-static bool FindInZip(Flint *flint, FExec *ctx, const char *clsName, uint16_t length, ZipFileReader *zip) {
+/* The class file, from the program jar or else the class path. */
+static const uint8_t *findClassFile(Flint *flint, const char *clsName, uint16_t length, uint32_t *size, bool *owned) {
+    if(length == 0xFFFF) length = (uint16_t)strlen(clsName);
     uint32_t index = 0;
-
-    const char *jar = flint->getProgram();
-    if(jar != NULL) {
-        new (zip)ZipFileReader(ctx, jar);
-        if(zip->open()) {
-            if(zip->gotoClassFile(clsName, length)) return true;
-            zip->close();
+    const char *path = flint->getProgram();
+    if(path == NULL) path = flint->getClassPath(index++);
+    while(path != NULL) {
+        JarFile *jar = JarFile::get(path);
+        JarFile::Entry *e = (jar != NULL) ? jar->find(clsName, length, ".class") : NULL;
+        if(e != NULL && e->method == 0) {
+            *size = e->size;
+            return jar->data(e, owned);
         }
+        path = flint->getClassPath(index++);
     }
-    while((jar = flint->getClassPath(index++)) != NULL) {
-        new (zip)ZipFileReader(ctx, jar);
-        if(zip->open()) {
-            if(zip->gotoClassFile(clsName, length)) return true;
-            zip->close();
-        }
-    }
-
-    return false;
+    return NULL;
 }
 
 static bool dumpAttribute(FileReader *reader) {
@@ -53,6 +53,7 @@ ClassLoader::ClassLoader(Flint *flint) : DictNode(), flint(flint) {
     poolCount = 0;
     thisClass = 0;
     superClass = 0;
+    majorVersion = 0;
     interfacesCount = 0;
     fieldsCount = 0;
     methodsCount = 0;
@@ -61,17 +62,22 @@ ClassLoader::ClassLoader(Flint *flint) : DictNode(), flint(flint) {
     hash = 0;
     monitorOwnId = 0;
     monitorCount = 0;
-    instTemplate = NULL;
+    instFields = NULL;
     instCount = 0;
     instObjCount = 0;
     instReady = 0;
+    instRefs = NULL;
+    weakRef = 0;
+    instScan = 0;
     poolTable = NULL;
     interfaces = NULL;
     fields = NULL;
     methods = NULL;
     nestMembers = NULL;
     staticFields = NULL;
-    filePath = NULL;
+    image = NULL;
+    imageSize = 0;
+    imageOwned = false;
 }
 
 uint32_t ClassLoader::getHashKey(void) const {
@@ -89,13 +95,13 @@ int32_t ClassLoader::compareKey(DictNode *other) const {
 bool ClassLoader::load(FileReader *reader) {
     char buff[FILE_NAME_BUFF_SIZE];
     char *utf8Buff = buff;
-    uint16_t utf8Length = sizeof(buff);
+    uint32_t utf8Length = sizeof(buff);
     FExec *ctx = reader->getContext();
-    this->filePath = reader->getFilePath();
     /* if(!FReadSwapUInt32(reader, magic)) return false; */         /* magic = */
     /* if(!FReadSwapUInt16(reader, minorVersion)) return false; */  /* minorVersion = */
     /* if(!FReadSwapUInt16(reader, majorVersion)) return false; */  /* majorVersion = */
-    if(!reader->offset(8)) return false;
+    if(!reader->offset(6)) return false;
+    if(!reader->readSwapUInt16(majorVersion)) return false;
     if(!reader->readSwapUInt16(poolCount)) return false;
     poolCount--;
     poolTable = (ConstPool *)flint->malloc(ctx, poolCount * sizeof(ConstPool));
@@ -108,10 +114,11 @@ bool ClassLoader::load(FileReader *reader) {
             case CONST_UTF8: {
                 uint16_t length;
                 if(!reader->readSwapUInt16(length)) return false;
-                if(length > utf8Length) {
-                    utf8Buff = (char *)((utf8Buff == buff) ? flint->malloc(ctx, length) : flint->realloc(ctx, utf8Buff, length));
+                if((uint32_t)length + 1 > utf8Length) {     /* + 1: the terminator below */
+                    uint32_t cap = (uint32_t)length + 1;
+                    utf8Buff = (char *)((utf8Buff == buff) ? flint->malloc(ctx, cap) : flint->realloc(ctx, utf8Buff, cap));
                     if(utf8Buff == NULL) return false;
-                    utf8Length = length;
+                    utf8Length = cap;
                 }
                 if(reader->read(utf8Buff, length) != length) return false;
                 utf8Buff[length] = 0;
@@ -293,24 +300,21 @@ bool ClassLoader::load(FileReader *reader) {
 }
 
 ClassLoader *ClassLoader::load(Flint *flint, FExec *ctx, const char *clsName, uint16_t length) {
-    FileReader *reader;
-    ZipFileReader zip;
-
-    if(FindInZip(flint, ctx, clsName, length, &zip))
-        reader = &zip;
-    else
-        return NULL;
-    if(!reader->open())
-        return NULL;
+    uint32_t size;
+    bool owned;
+    const uint8_t *image = findClassFile(flint, clsName, length, &size, &owned);
+    if(image == NULL) return NULL;
     ClassLoader *loader = (ClassLoader *)flint->malloc(ctx, sizeof(ClassLoader));
-    if(loader == NULL) return NULL;
-    new (loader)ClassLoader(flint);
-    if(loader->load(reader) == false) {
-        loader->~ClassLoader();
-        flint->free(loader);
+    if(loader == NULL) {
+        if(owned) FlintAPI::System::free((void *)image);
         return NULL;
     }
-    if(reader->close() == false) {
+    new (loader)ClassLoader(flint);
+    loader->image = image;
+    loader->imageSize = size;
+    loader->imageOwned = owned;
+    FileReader reader(ctx, image, size);
+    if(loader->load(&reader) == false) {
         loader->~ClassLoader();
         flint->free(loader);
         return NULL;
@@ -407,6 +411,7 @@ ConstNameAndType *ClassLoader::getConstNameAndType(FExec *ctx, uint16_t poolInde
             }
             new (tmp)ConstNameAndType(getConstUtf8(nameIndex), getConstUtf8(descIndex));
             *(uint32_t *)&poolTable[poolIndex].value = (uint32_t)tmp;
+            PUBLISH();
             *(ConstPoolTag *)&poolTable[poolIndex].tag = CONST_NAME_AND_TYPE;
         }
         flint->unlock();
@@ -434,6 +439,7 @@ ConstField *ClassLoader::getConstField(FExec *ctx, uint16_t poolIndex) {
             }
             new (tmp)ConstField(getConstClassName(classNameIndex), nameAndType);
             *(uint32_t *)&poolTable[poolIndex].value = (uint32_t)tmp;
+            PUBLISH();
             *(ConstPoolTag *)&poolTable[poolIndex].tag = CONST_FIELD;
         }
         flint->unlock();
@@ -461,6 +467,7 @@ ConstMethod *ClassLoader::getConstMethod(FExec *ctx, uint16_t poolIndex) {
             }
             new (tmp)ConstMethod(getConstClassName(classNameIndex), nameAndType);
             *(uint32_t *)&poolTable[poolIndex].value = (uint32_t)tmp;
+            PUBLISH();
             *(ConstPoolTag *)&poolTable[poolIndex].tag = CONST_METHOD;
         }
         flint->unlock();
@@ -488,6 +495,7 @@ ConstInterfaceMethod *ClassLoader::getConstInterfaceMethod(FExec *ctx, uint16_t 
             }
             new (tmp)ConstInterfaceMethod(getConstClassName(classNameIndex), nameAndType);
             *(uint32_t *)&poolTable[poolIndex].value = (uint32_t)tmp;
+            PUBLISH();
             *(ConstPoolTag *)&poolTable[poolIndex].tag = CONST_INTERFACE_METHOD;
         }
         flint->unlock();
@@ -504,6 +512,7 @@ JString *ClassLoader::getConstString(FExec *ctx, uint16_t poolIndex) {
             JString *str = flint->getConstString(ctx, utf8);
             if(str != NULL) {
                 *(uint32_t *)&constPool->value = (uint32_t)str;
+                PUBLISH();
                 *(ConstPoolTag *)&constPool->tag = CONST_STRING;
             }
             flint->unlock();
@@ -522,6 +531,7 @@ JClass *ClassLoader::getConstClass(FExec *ctx, uint16_t poolIndex) {
             const char *clsName = getConstUtf8(constCls->clsNameIndex);
             JClass *cls = flint->findClass(ctx, clsName);
             constCls->cls = cls;
+            PUBLISH();
             if(cls != NULL)
                 constCls->tag = CONST_CLASS;
         }
@@ -574,10 +584,10 @@ uint16_t ClassLoader::getMethodsCount(void) const {
 
 MethodInfo *ClassLoader::getMethodInfo(FExec *ctx, uint16_t methodIndex) {
     MethodInfo *method = &methods[methodIndex];
-    if(method->accessFlag & METHOD_UNLOADED) {
+    if((method->accessFlag & METHOD_UNLOADED) && !(method->accessFlag & METHOD_ABSTRACT)) {
         flint->lock();
         if(method->accessFlag & METHOD_UNLOADED) {
-            FileReader reader(ctx, filePath);
+            FileReader reader(ctx, image, imageSize);
             if(!reader.open()) {
                 flint->unlock();
                 return NULL;
@@ -590,7 +600,12 @@ MethodInfo *ClassLoader::getMethodInfo(FExec *ctx, uint16_t methodIndex) {
 
             if(!reader.close()) { flint->free(attrCode); flint->unlock(); return NULL; }
 
+            /* A synchronized method gets one extra (last) local slot holding the monitor it took:
+             * local 0 cannot be used for unlocking, obfuscators reuse the slot of `this`. */
+            if(method->accessFlag & METHOD_SYNCHRONIZED) ((CodeAttribute *)attrCode)->maxLocals++;
+
             method->code = attrCode;
+            PUBLISH();
             method->accessFlag = (MethodAccessFlag)(method->accessFlag & ~METHOD_UNLOADED);
         }
         flint->unlock();
@@ -623,6 +638,33 @@ MethodInfo *ClassLoader::getMethodInfo(FExec *ctx, const char *name, const char 
         }
     }
     return NULL;
+}
+
+MethodInfo *ClassLoader::findDeclaredMethod(const ConstNameAndType *nameAndType) const {
+    for(uint16_t i = 0; i < methodsCount; i++) {
+        if(nameAndType->hash == methods[i].hash && strcmp(nameAndType->name, methods[i].name) == 0 && strcmp(nameAndType->desc, methods[i].desc) == 0)
+            return &methods[i];
+    }
+    return NULL;
+}
+
+ClassLoader *ClassLoader::findStaticFieldOwner(FExec *ctx, const ConstNameAndType *nameAndType, uint32_t depth) {
+    if(depth > 64) return NULL;
+    for(uint16_t i = 0; i < fieldsCount; i++) {
+        const FieldInfo *fi = &fields[i];
+        if((fi->accessFlag & FIELD_STATIC) && fi->hash == nameAndType->hash && strcmp(fi->name, nameAndType->name) == 0 && strcmp(fi->desc, nameAndType->desc) == 0)
+            return this;
+    }
+    for(uint16_t i = 0; i < interfacesCount; i++) {
+        ClassLoader *il = flint->findLoader(ctx, getInterface(i));
+        if(il == NULL) return NULL;
+        ClassLoader *r = il->findStaticFieldOwner(ctx, nameAndType, depth + 1);
+        if(r != NULL) return r;
+    }
+    const char *superName = getSuperClassName();
+    if(superName == NULL) return NULL;
+    ClassLoader *sl = flint->findLoader(ctx, superName);
+    return (sl != NULL) ? sl->findStaticFieldOwner(ctx, nameAndType, depth + 1) : NULL;
 }
 
 MethodInfo *ClassLoader::getMainMethodInfo(FExec *ctx) {
@@ -689,18 +731,25 @@ FieldValue *ClassLoader::getStaticFieldByIndex(uint32_t index) const {
 StaticInitStatus ClassLoader::getStaticInitStatus(void) const {
     if(loaderFlags & FLAG_STATIC_INIT)
         return INITIALIZED;
+    if(loaderFlags & FLAG_STATIC_FAILED)
+        return INIT_FAILED;
     return (staticFields == NULL) ? UNINITIALIZED : INITIALIZING;
 }
 
 void ClassLoader::staticInitialized(void) {
+    PUBLISH();
     loaderFlags |= FLAG_STATIC_INIT;
+}
+
+void ClassLoader::staticInitFailed(void) {
+    loaderFlags |= FLAG_STATIC_FAILED;
 }
 
 bool ClassLoader::initStaticFields(FExec *ctx) {
     staticFields = (FieldsData *)flint->malloc(ctx, sizeof(FieldsData));
     if(staticFields == NULL) return false;
     new (staticFields)FieldsData();
-    return staticFields->init(flint, ctx, this, true);
+    return staticFields->init(flint, ctx, this);
 }
 
 void ClassLoader::clearStaticFields(void) {
@@ -716,15 +765,46 @@ bool ClassLoader::prepareInstanceLayout(FExec *ctx) {
     if(instReady) return true;
     flint->lock();
     if(!instReady) {
-        FieldsData fd;
-        if(!fd.initNonStatic(flint, ctx, this)) {
-            fd.destroy(flint);
-            flint->unlock();
-            return false;
+        /* (by name: getSuperClass would recurse endlessly here) */
+        uint32_t slots = 0, refs = 0;
+        bool weak = false;
+        for(ClassLoader *ld = this; ld != NULL; ) {
+            for(uint16_t i = 0; i < ld->fieldsCount; i++) {
+                if(ld->fields[i].accessFlag & FIELD_STATIC) continue;
+                slots += FieldsData::slotsOf(&ld->fields[i]);
+                if(FieldsData::isRef(&ld->fields[i])) refs++;
+            }
+            if(strcmp(ld->getName(), "java/lang/ref/Reference") == 0) weak = true;
+            const char *superName = ld->getSuperClassName();
+            if(superName == NULL) break;
+            ld = flint->findLoader(ctx, superName);
+            if(ld == NULL) { flint->unlock(); return false; }
         }
-        instTemplate = fd.fields;           /* ownership moves to the loader */
-        instCount = fd.count;
-        instObjCount = fd.objCount;
+        uint8_t *mem = (uint8_t *)flint->malloc(ctx, slots * sizeof(const FieldInfo *) + refs * sizeof(uint16_t) + 4);
+        if(mem == NULL) { flint->unlock(); return false; }
+        memset(mem, 0, slots * sizeof(const FieldInfo *));
+        instFields = (const FieldInfo **)mem;
+        instRefs = (uint16_t *)(mem + slots * sizeof(const FieldInfo *));
+        /* superclass fields first */
+        uint32_t end = slots;
+        for(ClassLoader *ld = this; ld != NULL; ) {
+            for(int32_t i = (int32_t)ld->fieldsCount - 1; i >= 0; i--) {
+                const FieldInfo *fi = &ld->fields[i];
+                if(fi->accessFlag & FIELD_STATIC) continue;
+                end -= FieldsData::slotsOf(fi);
+                instFields[end] = fi;
+            }
+            const char *superName = ld->getSuperClassName();
+            ld = (superName != NULL) ? flint->findLoader(ctx, superName) : NULL;
+        }
+        refs = 0;
+        for(uint32_t i = 0; i < slots; i++)
+            if(instFields[i] != NULL && FieldsData::isRef(instFields[i])) instRefs[refs++] = (uint16_t)i;
+        weakRef = weak;
+        instScan = (refs != 0 || weak);
+        instCount = (uint16_t)slots;
+        instObjCount = (uint16_t)refs;
+        PUBLISH();
         instReady = 1;
     }
     flint->unlock();
@@ -732,7 +812,8 @@ bool ClassLoader::prepareInstanceLayout(FExec *ctx) {
 }
 
 ClassLoader::~ClassLoader(void) {
-    if(instTemplate) flint->free(instTemplate);
+    if(imageOwned) FlintAPI::System::free((void *)image);
+    if(instFields) flint->free(instFields);
     if(poolCount && poolTable) {
         for(uint32_t i = 0; i < poolCount; i++) {
             switch(poolTable[i].tag) {

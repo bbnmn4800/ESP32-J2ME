@@ -4,15 +4,23 @@
 #include <string.h>
 
 #include "flint_system_api.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 
 using namespace FlintAPI::IO;
 
-/* ROM miniz (present on the S3 and the P4): raw-deflate inflate into a caller buffer. */
-extern "C" size_t tinfl_decompress_mem_to_mem(void *pOut_buf, size_t out_buf_len,
-    const void *pSrc_buf, size_t src_buf_len, int flags);
-#define TINFL_FAILED ((size_t)-1)
+#include "miniz.h"
+
+/* ROM miniz (present on the S3 and the P4). Its own mem_to_mem function keeps 11 KB of state on the
+ * stack, too much for the main task. */
+size_t j2me_inflate(void *out, size_t outLen, const void *src, size_t srcLen, bool zlib)
+{
+    tinfl_decompressor *d = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor));
+    if (!d) return J2ME_INFLATE_FAILED;
+    tinfl_init(d);
+    tinfl_status st = tinfl_decompress(d, (const mz_uint8 *)src, &srcLen, (mz_uint8 *)out, (mz_uint8 *)out, &outLen,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF | (zlib ? TINFL_FLAG_PARSE_ZLIB_HEADER : 0));
+    free(d);
+    return st == TINFL_STATUS_DONE ? outLen : J2ME_INFLATE_FAILED;
+}
 
 static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static inline uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
@@ -118,9 +126,9 @@ static uint8_t *jar_read(const JarDir *d, const JarEntry *e, uint32_t *len)
     } else if (e->method == 8) {
         uint8_t *src = (uint8_t *)malloc(e->csize ? e->csize : 1);
         if (!src || !readAt(d->fh, dataOff, src, e->csize)) { free(src); free(out); return NULL; }
-        size_t got = e->usize ? tinfl_decompress_mem_to_mem(out, e->usize, src, e->csize, 0) : 0;
+        size_t got = e->usize ? j2me_inflate(out, e->usize, src, e->csize, false) : 0;
         free(src);
-        if (got == TINFL_FAILED || got != e->usize) { free(out); return NULL; }
+        if (got == J2ME_INFLATE_FAILED || got != e->usize) { free(out); return NULL; }
     } else { free(out); return NULL; }
     out[e->usize] = 0;
     if (len) *len = e->usize;
@@ -216,40 +224,36 @@ bool j2me_jar_repack(const char *src, const char *dst, char *err, int errLen)
     return true;
 }
 
-/* ------------------------------------------------------------------------------------------ */
 /* Program-jar resources                                                                       */
-static JarDir s_res;
 static char s_resPath[FILE_NAME_BUFF_SIZE];
-static SemaphoreHandle_t s_resMtx;
 
 void j2me_res_set_jar(const char *jarPath)
 {
-    if (!s_resMtx) s_resMtx = xSemaphoreCreateMutex();
-    xSemaphoreTake(s_resMtx, portMAX_DELAY);
-    jar_close(&s_res);
     s_resPath[0] = 0;
     if (jarPath && strlen(jarPath) < sizeof s_resPath) strcpy(s_resPath, jarPath);
-    xSemaphoreGive(s_resMtx);
 }
 
-uint8_t *j2me_res_read(const char *name, uint32_t *len)
+bool j2me_res_find(const char *name, J2meRes *res)
 {
-    if (!s_resMtx || !s_resPath[0]) return NULL;
-    xSemaphoreTake(s_resMtx, portMAX_DELAY);
-    uint8_t *r = NULL;
-    if (!s_res.cd) {
-        /* keep the directory in RAM; the file handle is reopened per read (FatFs open-file limit) */
-        if (jar_open(s_resPath, &s_res)) { fclose(s_res.fh); s_res.fh = NULL; }
-    }
-    JarEntry e;
-    if (s_res.cd && jar_find(&s_res, name, &e)) {
-        s_res.fh = fopen(s_resPath, FILE_MODE_READ);
-        if (s_res.fh) {
-            r = jar_read(&s_res, &e, len);
-            fclose(s_res.fh);
-            s_res.fh = NULL;
-        }
-    }
-    xSemaphoreGive(s_resMtx);
-    return r;
+    if (!s_resPath[0]) return false;
+    JarFile *jar = JarFile::get(s_resPath);
+    if (!jar) return false;
+    if (name[0] == '/') name++;
+    JarFile::Entry *e = jar->find(name, (uint32_t)strlen(name));
+    if (!e || (e->method != 0 && e->method != 8)) return false;
+    res->jar = jar; res->entry = e; res->size = e->size;
+    return true;
+}
+
+bool j2me_res_load(const J2meRes *res, void *out)
+{
+    JarFile::Entry *e = res->entry;
+    if (e->size == 0) return true;
+    if (e->method == 0) return res->jar->readData(e, out);
+    bool owned;
+    const uint8_t *src = res->jar->data(e, &owned);
+    if (!src) return false;
+    size_t got = j2me_inflate(out, e->size, src, e->packedSize, false);
+    if (owned) FlintAPI::System::free((void *)src);
+    return got == e->size;
 }

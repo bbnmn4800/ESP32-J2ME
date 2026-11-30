@@ -68,6 +68,8 @@ private:
 
     friend class ClassLoader;
     friend class FieldsData;
+    friend class JObject;
+    friend class JitCompiler;
 };
 
 class ConstMethod {
@@ -77,6 +79,18 @@ public:
 private:
     class MethodInfo *methodInfo;
     uint8_t argc;
+    /* Inline cache of a virtual / interface call site: receiver class -> method. Entries are never
+     * changed or removed once published (classes are not unloaded), so readers need no lock. The
+     * first receiver class is stored inline, the others are chained. */
+    struct ICEntry { class JClass *cls; class MethodInfo *method; ICEntry *next; };
+    class JClass * volatile icClass;
+    class MethodInfo *icMethod;
+    ICEntry * volatile icMore;
+    class MethodInfo *icFind(class JClass *cls) const {
+        if(icClass == cls) return icMethod;
+        for(const ICEntry *e = icMore; e != NULL; e = e->next) if(e->cls == cls) return e->method;
+        return NULL;
+    }
 public:
     uint8_t getArgc(void) const { return argc; }
 private:
@@ -87,6 +101,8 @@ private:
     friend class Flint;
     friend class FExec;
     friend class ClassLoader;
+    friend class FJit;
+    friend class JitCompiler;
 };
 
 typedef ConstMethod ConstInterfaceMethod;

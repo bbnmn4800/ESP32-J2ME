@@ -30,8 +30,10 @@ to the repo root.
 **JC4880P443C notes** (bring-up recipe from the MIT `third_party/guition-jc4880p4-bsp`):
 - Game renders at native **240×320**; `lcd_present()` scales it **2×** → top 480×640. Bottom 480×160 is
   the touch keypad (numpad + OK/BK soft-key column). Two DPI framebuffers, vsync-gated swap.
-- flint.drawing is big-endian **BGR565**; the P4 driver converts to native RGB565 in software
-  (`LCD_SWAP_RB` in `boards/JC4880P443C/main/lcd.c`).
+- Images and screen buffers hold **native RGB565** on this board (`PIX565_NATIVE`, `espjvm/j2me/pix565.h`); the
+  S3 board keeps the panel's big-endian BGR565.
+- **PMP split is off** (`CONFIG_ESP_SYSTEM_PMP_IDRAM_SPLIT=n`): the JIT writes and executes code in internal RAM,
+  so SRAM is not write-xor-execute protected on this board.
 - Console + debugger = native **USB-Serial-JTAG** (full-speed USB-C port) → `/dev/ttyACM*`, auto-reset works.
 - **Bootloader is at 0x2000** on the P4 (not 0x0); `build.sh` reads all offsets from `build/flasher_args.json`.
 - **`CONFIG_SPIRAM_XIP_FROM_PSRAM=y` is mandatory**: Java thread stacks live in PSRAM; without XIP every
@@ -54,19 +56,25 @@ midp/src/                   MIDP/CLDC shim: javax.microedition.{lcdui,lcdui.game
                             + board.{Lcd,Touch,Png,Audio} native bridges                       → files/lib/midp.jar
 midp/src/j2me/              Launcher (game menu) + GameBoot (starts MIDlet-1 of a game jar)
 apps/GameRun/src/Main.java  legacy built-in Diamond Rush entry (menu item "Built-in app") → files/FlintApp.jar
-espjvm/flintjvm/vm/src/     VM core (flint.cpp, flint_execution.cpp, flint_class_loader.cpp, zip reader)
+espjvm/flintjvm/vm/src/     VM core: interpreter (flint_execution.cpp), JIT (flint_jit.cpp, P4 only), object heap
+                            (flint_heap.cpp), collector (flint.cpp), classes, jar index (flint_jar.cpp)
 espjvm/flintjvm/impl/src/   FatFs file API, FreeRTOS threads (Java stacks in PSRAM), lwIP
 espjvm/core/src/            app_main, board init per chip (esp_board_esp32_*.cpp), USB-Serial-JTAG debugger
 espjvm/system_api/src/      console I/O, key-input ring buffer, classpath (getClassPath)
 espjvm/j2me/                J2ME player: boot selection (launcher vs game, NVS + restart), SD mount hook,
                             jar reader/repacker + program-jar resources, board.Sys natives
+                            drawing natives (flint_native_pix.cpp, pix_pie_p4.S), PNG decoder, serial console
 espjvm/audio/               sound engine (board-independent): MIDI synth + WAV + tones, mixer task
                             (j2me_audio.c) and the board.Audio bridge (flint_native_audio.cpp)
 espjvm/native/src/          flint.io natives (GPIO/ADC/I2C/SPI/UART/…; chip-guarded)
-boards/<BOARD>/main/        lcd.c, touch.c, audio_hw.c (P4), flint_native_{lcd,touch,png}.cpp, sdkconfig.defaults, partitions.csv
+boards/<BOARD>/main/        lcd.c, touch.c, audio_hw.c (P4), flint_native_{lcd,touch}.cpp, partitions.csv; P4: flash_fast.c (mapped
+                            flash reads), fast_mem.c (memcpy & co.); boards/<BOARD>/sdkconfig.defaults
 files/                      becomes the on-flash FAT "storage" partition (lib jars, fonts/, FlintApp.jar, res/)
 game/                       your game JARs (git-ignored)
 tools/play.py               serial terminal that forwards keystrokes (play from the PC keyboard)
+tools/console.py            scripted console: launch games, press keys, screenshots, profiling (`!help` on the board)
+tools/conform/              JVM conformance suite: the same tests on the PC's JDK and on the board, outputs compared
+tools/dev/                  development helpers (see *Testing and measuring*)
 third_party/                guition-jc4880p4-bsp (MIT) — P4 board reference
 ```
 
@@ -98,6 +106,7 @@ python3 tools/play.py /dev/ttyACM0 # play/monitor; quit with Ctrl-]
 | `o` | left soft key (OK / Options) |
 | `b` | right soft key (Back) |
 | `0`–`9`, `*`, `#` | pass through |
+| hold `*` for 1.5 s | 2 4 6 8 5 become the Nokia joystick (key codes −1…−5), again: digits (some builds ignore digits) |
 
 Sound works on the P4 board (Nov 2026) — see *Audio* below. On the S3 board the engine runs silently
 (timing + END_OF_MEDIA only; no codec driver there yet).
@@ -106,7 +115,7 @@ Sound works on the P4 board (Nov 2026) — see *Audio* below. On the S3 board th
 
 ## Running games from the SD card
 
-SD card layout (FAT32): put games in **`/games/*.jar`**. The player creates `/j2me/cache/` (unpacked
+SD card layout (FAT32): put games in **`/games/*.jar`** (the card's root and one level of subfolders work too). The player creates `/j2me/cache/` (unpacked
 copies) and `/saves/` (game saves) itself.
 
 - **Boot** (`espjvm/j2me/j2me_boot.cpp`): with no launch request the VM runs `j2me.Launcher` from
@@ -114,11 +123,13 @@ copies) and `/saves/` (game saves) itself.
   On that boot the request is consumed, the game's cache jar becomes the program and
   `j2me.GameBoot` starts the class named in the manifest's `MIDlet-1`. After a crash (panic reset)
   the launcher comes back with a message.
-- **Why a cache jar:** Flint loads method bytecode lazily by seeking into the raw jar, so it only
-  understands STORED entries (and no zip comment). `j2me_jar_repack()` inflates the game jar once
-  into `/j2me/cache/<name>.jar` (+ `.id` stamp of size/date); the original file is never modified.
-- **Resources:** `Class.getResourceAsStream` → native `readResource0` reads the program jar
-  (directory cached in RAM), falling back to `/res` (the built-in app's extracted assets).
+- **Why a cache jar:** classes are used straight from the jar's bytes (method code is loaded on the first call),
+  so entries must be STORED. `j2me_jar_repack()` inflates the game jar once into `/j2me/cache/<name>.jar`
+  (+ `.id` stamp of size/date); the original file is never modified.
+- **Reading jars** (`flint_jar.cpp`): the directory is hashed in RAM; a jar that is small compared to the free
+  memory (< 1/8, at most 6 MB) is kept in RAM completely, others are read entry by entry.
+- **Resources:** `Class.getResourceAsStream` → native `readResource0` reads the program jar through that index,
+  falling back to `/res` (the built-in app's extracted assets).
   Relative names resolve against the class's package.
 - **Leaving a game:** `MIDlet.notifyDestroyed()` → launcher; or hold the red soft key (BK) for 3 s.
 - **Saves (RMS):** `RecordStore` persists to `<SD>/saves/<vendor_suite>/<store>.rms` (internal
@@ -139,7 +150,7 @@ copies) and `/saves/` (game saves) itself.
 or IMA-ADPCM). Anything else gets a silent `NullPlayer`. `Manager.playTone()` beeps.
 
 - **Engine** (`espjvm/audio/j2me_audio.c`): 32 kHz, 32 voices, 1 ms sequencer slices, one native task
-  (core 0, prio 6) mixing 256-frame blocks into `audio_hw_write()`. Instruments are procedural (2-op FM /
+  (core 1, prio 6) mixing 256-frame blocks into `audio_hw_write()`. Instruments are procedural (2-op FM /
   wavetable + filtered noise, picked by GM program family); channel 10 is a synthesized drum kit. No
   SoundFont — tweak the `P_*` / `D_*` patch tables to change the sound.
 - **Boards** provide `audio_hw_init/audio_hw_write` and define `J2ME_AUDIO_HW`; without it the engine
@@ -153,7 +164,76 @@ or IMA-ADPCM). Anything else gets a silent `NullPlayer`. `Manager.playTone()` be
 - Host test: `espjvm/audio/j2me_audio.c` compiles on a PC with stub FreeRTOS headers — handy for
   rendering a game's MIDIs to WAV to tune patches without flashing.
 
+## How the VM works
+
+**Execution.** Methods start in the interpreter (`FExec::exec`, threaded code in internal RAM, quickened field
+instructions, inline caches in `ConstMethod`). After 1500 calls + loop iterations a method is compiled by the JIT
+(`flint_jit.cpp`, RISC-V only; the S3 only interprets). It is a template compiler with a register allocator per
+block; innermost loops keep their hottest locals (and array lengths) in registers, small methods are inlined, and
+blocks the interpreter has never executed are left out. Anything rare (unresolved classes, exceptions, class
+initialization, contended monitors) leaves the compiled code and continues in the interpreter at the same
+bytecode; code that is left often is recompiled. Both use the same Java stack frames, so either can call or return
+into the other. Code lives in internal RAM; when that is full, everything not referenced from any stack is thrown
+away (`FJit::reclaim`).
+
+**Objects.** A 16-byte header (class, array length, monitor) and 4 bytes per field slot (8 for long/double).
+`flint_heap.cpp`: pages of equal cells; mark bits live outside the objects and become the allocation bits after a
+collection, so nothing is swept. Each thread allocates by bumping a pointer through a run of free cells, inline in
+compiled code. Objects over 2 KB are separate blocks. Class objects and string literals are permanent.
+
+**Threads.** All Java threads run on core 0, like on the single-core phones the games were tested on; core 1 has the
+display, sound and touch tasks.
+
+**Collector.** Stop-the-world mark & sweep. Threads stop at backward branches and method entries; a thread blocked in
+a `SafeRegion` counts as stopped. Java stacks are scanned conservatively, everything else exactly.
+
+Rules for native methods:
+- Objects you create stay alive until your native method returns to Java (`FExec::refs`). Nothing else keeps an
+  object alive: don't store object pointers in C variables that outlive the call.
+- Put a `SafeRegion` around anything that can block. Inside it, only touch objects from your arguments or that you
+  created in this call.
+- `newArray` does not clear the array (`newByteArray` & co. do).
+- `float` arguments and results are `jfloat` (a class, passed in an integer register), never `float`.
+
+**Drawing.** `javax.microedition.lcdui.Graphics` → `board.Pix` → `flint_native_pix.cpp`. Images with alpha get a list of
+opaque / transparent / translucent runs when they are first drawn. On the P4, long runs use the vector unit
+(`pix_pie_p4.S`) with interrupts off for a few microseconds (using it the FreeRTOS way would pin the Java thread to one
+core). `lcd_present` copies the finished frame; a task on core 1 scales and shows it.
+
+## Testing and measuring
+
+Everything below talks to the board through `/dev/ttyACM0` (close other monitors).
+
+```bash
+python3 tools/conform/run.py                        # PC (JDK 17+) = expected, board = actual, compare: 348 results
+python3 tools/conform/run.py --board --parts --jit=1 --stress=23     # everything compiled, GC every 23 allocations, dead
+                                                    # objects overwritten. Run this after any VM, JIT or library change.
+FLINT_JIT_SMALL=1 ./build.sh                        # test build whose JIT constantly runs out of code memory
+tools/console.py "run /lib/midp.jar j2me/GameTest" "wait 20"       # lcdui.game self test (positions and collisions vs. pixels)
+tools/console.py "run /test/conform.jar conf/FileIo" "wait 20"     # SD card file integrity
+tools/console.py "obj pkg/Class field.field"        # inspect a running game's objects
+tools/dev/fb.sh                                     # build + flash, errors only
+tools/dev/bench2.sh                                 # macro benchmark (checksums must match the JDK's)
+tools/dev/games.sh ; tools/dev/race.sh 60           # frame rates of real games
+tools/dev/soak.sh                                   # long run of three games
+python3 tools/dev/cprof.py 8                        # cycle profile of both cores, C++ and compiled Java
+python3 tools/dev/annotate.py DrawRegion            # instruction-level profile of a C++ function
+python3 tools/dev/jitdis.py "Cls.method"            # machine code of a compiled method
+python3 tools/dev/startup.py tower                  # timeline of a game's start
+```
+Profiler names to know: `? 4ffXX000` = shared JIT stubs; time with interrupts off shows up where they are switched on
+again (`vPortExitCriticalMultiCore`, the end of `pie_end`).
+
 ## Gotchas / lessons learned
+
+- **`thread_local` on the P4**: with only zero-initialized thread-local variables ESP-IDF's linker script puts them where
+  FreeRTOS copies unrelated bytes; every new task then starts with garbage in them. One initialized variable
+  (`currentThread` in `flint_execution.cpp`) keeps the layout right. Don't remove its marker field.
+- **ROM functions are not free**: the ROM's memcpy works byte by byte (→ `fast_mem.c`), `tinfl_decompress_mem_to_mem` needs
+  11 KB of stack (→ `j2me_inflate`). `CONFIG_LIBC_OPTIMIZED_MISALIGNED_ACCESS` does not boot on this chip revision.
+- **Big SD reads/writes need aligned DMA memory**, otherwise the driver goes sector by sector (2 instead of 10 MB/s): see the
+  bounce buffer in `fatfs_system_io_api.cpp`.
+- **Never call `cache_ll_*` directly** (one cache-sync unit, shared with the LCD driver): `esp_cache_msync` only.
 
 - **Only `FlintAPI::System::consoleWrite` is visible** on the console; `ESP_LOGx`/`esp_rom_printf` are
   silent. No `snprintf` on Java/task stacks (newlib vfprintf can fault) — format ints by hand.
@@ -170,15 +250,18 @@ or IMA-ADPCM). Anything else gets a silent `NullPlayer`. `Manager.playTone()` be
 
 ## Status
 
-**Working (both boards):** boot, MIDlet creation, display, PNG decode, menus, serial-keyboard and
-on-screen touch input, gameplay.
+**Working (P4 board):** boot, launcher, SD card, saves, sound, fonts, touch keypad and serial keyboard; Asphalt 4 (30 fps in
+the race, its own limit), Tower Bloxx, Diamond Rush (19.5 fps, its own limit). CLDC 1.1 library complete.
 
-**Done (Nov 2026):** SD card, resources from the JAR, launcher menu, persistent RMS on SD, system fonts.
+**S3 board:** ran Diamond Rush in June 2026. Everything since (new heap, drawing layer, jar index) compiles for it but has
+**not been run on that hardware**.
 
-**Next (in order):**
-1. Other screen sizes (128×128, 176×208, 240×320, 320×240…) — scale-to-fit in `lcd_present()`.
-6. Audio: ToneControl / tone sequences, AMR/MP3, SoundFont option; S3 codec driver. Nokia UI API (`com.nokia.mid.ui.*`), more MIDP coverage.
+Also tried: Minigolf Mania 2 (playable, 25 fps), Jewel Fever (needs joystick mode, see *Controls*). Sega Rally 3D starts but
+stops at its first 3D screen.
 
-**Fixed VM/runtime bugs (history):** `getMethodInfo` index was `uint8_t` (classes with >256 methods);
-`invokespecial` NPE check; `String(byte[],int,int,charset)`; Latin-1 sign-extension; `GameCanvas.paint()`
-no-op; `Thread.setPriority0` no longer throws; crash-safe GC logging.
+**Known gaps:** JSR-184 (`javax.microedition.m3g`, mobile 3D) does not exist here; MIDP form items (`ChoiceGroup`, `TextField`, `StringItem`, `ImageItem`, `DateField`, `Gauge`-style items, item
+listeners), `javax.microedition.io` connections, `ToneControl`; byte formats of `DirectGraphics` pixels; AMR/MP3 sound; S3 sound driver; other screen sizes (scale-to-fit in `lcd_present()`).
+
+**Fixed VM/runtime bugs (history):** `getMethodInfo` index was `uint8_t` (classes with >256 methods); `invokespecial` NPE check;
+`String(byte[],int,int,charset)`; Latin-1 sign-extension; `GameCanvas.paint()` no-op; `Thread.setPriority0` no longer throws;
+crash-safe GC logging. Since then every language and library rule the conformance suite covers.

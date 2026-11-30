@@ -6,11 +6,13 @@
 #include "flint_common.h"
 #include "flint_debugger.h"
 #include "flint_list.h"
+#include "flint_heap.h"
 #include "flint_const_pool.h"
 #include "flint_method_info.h"
 #include "flint_java_thread.h"
 #include "flint_java_throwable.h"
 #include "flint_native_interface.h"
+#include "flint_system_api.h"
 #include "flint_default_conf.h"
 
 class FExec : public ListNode, public FNIEnv {
@@ -18,6 +20,8 @@ private:
     class Flint * const flint;
     const void ** volatile opcodes;
     const uint32_t stackLength;
+    int32_t *stackEnd;                /* end of the Java stack for compiled code */
+    int32_t * volatile jitLimit;      /* = stackEnd, or NULL to stop compiled code at its next check */
     MethodInfo *method;
     const uint8_t *code;
     uint32_t pc;
@@ -29,17 +33,32 @@ private:
     JThread *ownerThread;
     JThrowable *excp;
     JObject *currentWaiting;
-    /* Per-thread inline cache for invokevirtual / invokeinterface: (receiver class, call-site
-     * name-and-type) -> resolved method. Per thread, so no locking. */
-    struct ICEntry { JClass *cls; const void *key; MethodInfo *method; };
-    static constexpr uint32_t IC_SIZE = 256;
-    ICEntry *icache;          /* allocated on first use: kept out of line so the Java stack below
-                               * stays within the +-2 KiB load/store offset range of `this` */
+    /* Stop-the-world state, see flint_safe_region.h */
+    static constexpr uint32_t GC_RUNNING = 0, GC_SAFE = 1;
+    volatile uint32_t gcState;
+    uint32_t safeDepth;               /* touched by the owning thread only */
+    void gcStopRequest(void);         /* collector: make the interpreter notice the request */
+    void gcResume(void);
+    /* What this thread allocates from, without locking. (Keep big tables out of line: the Java stack
+     * below must stay within the +-2 KiB load/store offset range of `this`.) */
+    ObjHeap::Cache heapCache;
+    /* Objects that native code of this thread has created: they stay alive until the native method
+     * returns to Java code (the part above refBase is dropped then). */
+    JObject **refs;
+    uint32_t refTop, refBase, refCap;
+    void addRef(JObject *obj) { if(refTop < refCap) refs[refTop++] = obj; else addRefSlow(obj); }
+    void addRefSlow(JObject *obj);
+    void dropRefs(void) { refTop = refBase; }
     JClass *primArrayCls[8];  /* newarray: [Z [C [F [D [B [S [I [J, resolved once */
+    JClass *objectArrayCls;   /* [Ljava/lang/Object; : aastore needs no check */
     struct ArrEntry { JClass *comp; JClass *arr; };
     ArrEntry arrCache[16];    /* anewarray: component class -> array class */
-    MethodInfo *icLookup(JClass *cls, const void *key, ConstNameAndType *nameAndType);
-    MethodInfo *icPeek(JClass *cls, const void *key) const;     /* cached entry or NULL, no lookup */
+    struct TCEntry { JClass *from; JClass *to; uint32_t result; };
+    static constexpr uint32_t TC_SIZE = 64;
+    TCEntry *tcache;          /* checkcast/instanceof results (class relations never change) */
+    bool isInstanceCached(JObject *obj, JClass *type);
+    MethodInfo *icLookup(JClass *cls, ConstMethod *constMethod);
+    MethodInfo *icPeek(JClass *cls, const ConstMethod *cm) const { return cm->icFind(cls); }
     bool fastCall(MethodInfo *mi, uint32_t argc, uint32_t retPc);  /* inline frame push (interpreter) */
     void fastReturn(void);                                         /* inline frame pop (interpreter) */
     int32_t stack[];
@@ -57,6 +76,11 @@ private:
     JObject *stackPopObject(void);
 
     void stackPushArgs(uint32_t argc, va_list args);
+    /* The return-pc slot of a frame: a bytecode pc, or (pushed by compiled code) a native address. */
+    static uint32_t returnPc(uint32_t slot, uint32_t callPc, const uint8_t *callerCode) {
+        if(slot < 0x10000u) return slot;
+        return callPc + (callerCode[callPc] == 0xB9 ? 5 : 3);       /* invokeinterface is 5 bytes long */
+    }
     void stackSaveContext(void);
     void stackRestoreContext(void);
     void restoreContext(void);
@@ -77,7 +101,16 @@ private:
     void invokeSpecial(ConstMethod *constMethod);
     void invokeVirtual(ConstMethod *constMethod);
     void invokeInterface(ConstInterfaceMethod *interfaceMethod, uint8_t argc);
-    void invokeStaticCtor(ClassLoader *cls);
+    /* JVMS 5.5: make sure a class is initialized before its first use. True: go on. False: either
+     * <clinit> frames were pushed / another thread is at it (the current instruction must be
+     * re-executed) or an exception is pending. */
+    bool ensureInitialized(ClassLoader *loader);
+    bool startStaticInit(ClassLoader *loader);
+    ClassLoader *staticFieldOwner(ConstField *field);
+    bool lockForCall(MethodInfo *methodInfo, JObject *receiver, JObject **monitor);
+    void setFrameMonitor(MethodInfo *methodInfo, JObject *monitor);
+    bool resolveCallee(ConstMethod *constMethod);
+    void unwindTo(int32_t frameSp);
 
     void printBacktrace(void);   /* DEBUG: dump the Java call stack at throw time */
 
@@ -92,6 +125,11 @@ private:
 
     static void runTask(FExec *execution);
 public:
+    static FExec *current(void);      /* the Java thread running on this task, or NULL */
+    static void setCurrent(FExec *exec);
+    void enterSafe(void);
+    void leaveSafe(void);
+
     Flint *getFlint(void) const;
 
     bool run(MethodInfo *method, uint32_t argc = 0, ...);
@@ -103,6 +141,8 @@ public:
     bool hasException(void) const;
 
     JThread *getOwnerThread(void);
+
+    bool canStore(JObject *array, JObject *value);      /* aastore / arraycopy element check */
 
     JObject *getCurrentWaiting(void);
     void setCurrentWaiting(JObject *obj);
@@ -170,6 +210,8 @@ private:
     friend class Flint;
     friend class FDbg;
     friend class FNIEnv;
+    friend class FJit;
+    friend class JitCompiler;
 
     friend jobject NativeMethod_Invoke0(FNIEnv *, jobject, jobject, jobjectArray);
     friend jobject NativeConstructor_NewInstance0(FNIEnv *, jobject, jobjectArray);

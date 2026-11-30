@@ -58,6 +58,10 @@ javac -g -XDstringConcat=inline --system=none -encoding UTF-8 --module-path "$LI
     -d midp/bin $(find midp/src -name '*.java')
 jar c0f "$LIB/midp.jar" -C midp/bin . && echo "  midp OK"
 
+echo "=== conformance suite (files/test/conform.jar) ==="
+bash tools/conform/mkjar.sh 2>&1 | { grep -v "^Note:" || true; }
+[ -f files/test/conform.jar ] && echo "  conform OK"
+
 if [ -f "$GAME_JAR" ]; then
     echo "=== extract game assets -> files/res ==="
     rm -rf files/res; mkdir -p files/res

@@ -1,4 +1,5 @@
 
+#include <string.h>
 #include "ff.h"
 #include "flint.h"
 #include "flint_common.h"
@@ -72,18 +73,78 @@ FileHandle FlintAPI::IO::fopen(const char *fileName, FileMode mode) {
     return fp;
 }
 
+/* An SD card transfers many sectors at once only into aligned DMA memory; anything else is done sector
+ * by sector, ten times slower. Big reads go through a buffer that qualifies. */
+#define BOUNCE_SIZE     (16u * 1024u)
+#define BOUNCE_MIN      (8u * 1024u)
+#define BOUNCE_ALIGN    4096u           /* of the file position: the biggest sector size */
+static uint8_t *bounce;
+static FMutex bounceMutex;
+
 FileResult FlintAPI::IO::fread(FileHandle handle, void *buff, uint32_t btr, uint32_t *br) {
+    FIL *fp = (FIL *)handle;
+    uint8_t *dst = (uint8_t *)buff;
     UINT tmp;
-    FileResult ret = convertFileResult(f_read((FIL *)handle, buff, btr, &tmp));
-    *br = tmp;
-    return ret;
+    FRESULT ret = FR_OK;
+    uint32_t done = 0;
+    if(btr >= BOUNCE_MIN + BOUNCE_ALIGN) {
+        bounceMutex.lock();
+        if(bounce == NULL) bounce = (uint8_t *)FlintAPI::System::mallocDma(BOUNCE_SIZE);
+        if(bounce != NULL) {
+            uint32_t head = (uint32_t)(-(int32_t)f_tell(fp)) & (BOUNCE_ALIGN - 1);
+            if(head != 0) {
+                ret = f_read(fp, dst, head, &tmp);
+                done = tmp;
+            }
+            while(ret == FR_OK && done >= head && btr - done >= BOUNCE_ALIGN) {
+                uint32_t n = (btr - done < BOUNCE_SIZE) ? (btr - done) & ~(BOUNCE_ALIGN - 1) : BOUNCE_SIZE;
+                ret = f_read(fp, bounce, n, &tmp);
+                memcpy(dst + done, bounce, tmp);
+                done += tmp;
+                if(tmp != n) { head = ~0u; break; }       /* end of file */
+            }
+        }
+        bounceMutex.unlock();
+    }
+    if(ret == FR_OK && done < btr) {
+        ret = f_read(fp, dst + done, btr - done, &tmp);
+        done += tmp;
+    }
+    *br = done;
+    return convertFileResult(ret);
 }
 
 FileResult FlintAPI::IO::fwrite(FileHandle handle, void *buff, uint32_t btw, uint32_t *bw) {
+    FIL *fp = (FIL *)handle;
+    const uint8_t *src = (const uint8_t *)buff;
     UINT tmp;
-    FileResult ret = convertFileResult(f_write((FIL *)handle, buff, btw, &tmp));
-    *bw = tmp;
-    return ret;
+    FRESULT ret = FR_OK;
+    uint32_t done = 0;
+    if(btw >= BOUNCE_MIN + BOUNCE_ALIGN) {
+        bounceMutex.lock();
+        if(bounce == NULL) bounce = (uint8_t *)FlintAPI::System::mallocDma(BOUNCE_SIZE);
+        if(bounce != NULL) {
+            uint32_t head = (uint32_t)(-(int32_t)f_tell(fp)) & (BOUNCE_ALIGN - 1);
+            if(head != 0) {
+                ret = f_write(fp, src, head, &tmp);
+                done = tmp;
+            }
+            while(ret == FR_OK && done >= head && btw - done >= BOUNCE_ALIGN) {
+                uint32_t n = (btw - done < BOUNCE_SIZE) ? (btw - done) & ~(BOUNCE_ALIGN - 1) : BOUNCE_SIZE;
+                memcpy(bounce, src + done, n);
+                ret = f_write(fp, bounce, n, &tmp);
+                done += tmp;
+                if(tmp != n) break;                     /* card full */
+            }
+        }
+        bounceMutex.unlock();
+    }
+    if(ret == FR_OK && done < btw) {
+        ret = f_write(fp, src + done, btw - done, &tmp);
+        done += tmp;
+    }
+    *bw = done;
+    return convertFileResult(ret);
 }
 
 uint32_t FlintAPI::IO::fsize(FileHandle handle) {

@@ -22,9 +22,8 @@ public class Display {
         Lcd.init();
         sw = Lcd.width();
         sh = Lcd.height();
-        screenBuf = new byte[sw * sh * 2];
-        flint.drawing.Graphics fg = flint.drawing.Graphics.create(sw, sh, screenBuf);
-        screenGfx = new Graphics(fg, sw, sh, screenBuf);
+        screenBuf = board.Pix.newScreen(sw * sh * 2);
+        screenGfx = new Graphics(sw, sh, screenBuf);
         if (instance == null) instance = new Display();
         startInputFallback();
     }
@@ -34,12 +33,43 @@ public class Display {
      * repaint in reaction to a key would never get one that way, so a low-key thread pumps too
      * whenever the render path has been quiet for a while. A transition is delivered once. */
     private static final Object INPUT = new Object();
-    private static int touchPrev = -1;
+    private static final int NONE = -1000;              // no key (-1 is the joystick's "up")
+    private static int touchPrev = NONE;
     private static volatile long lastPump;
 
     public static void pumpInput() {
         lastPump = System.currentTimeMillis();
+        pump();
+    }
+
+    /* Some Nokia builds ignore the digits and want the joystick (-1 ... -5). Holding '*' for 1.5 s turns 2 4 6 8 5
+     * into the joystick, and back. */
+    private static boolean joystick;
+    private static long starSince;
+    private static int map(int key) {
+        if (key == '*') {
+            long now = System.currentTimeMillis();
+            if (starSince == 0) starSince = now;
+            else if (starSince > 0 && now - starSince > 1500) {
+                joystick = !joystick;
+                starSince = -1;                         // once per press
+                System.out.println("[keys] 2 4 6 8 5 = " + (joystick ? "joystick" : "digits"));
+            }
+        }
+        else starSince = 0;
+        if (!joystick) return key;
+        switch (key) {
+            case '2': return -1;
+            case '8': return -2;
+            case '4': return -3;
+            case '6': return -4;
+            case '5': return -5;
+            default: return key;
+        }
+    }
+    private static void pump() {
         int cur = board.Touch.poll();
+        cur = map(cur == -1 ? NONE : cur);
         int prev;
         synchronized (INPUT) {
             if (cur == touchPrev) return;
@@ -48,8 +78,8 @@ public class Display {
         }
         Displayable d = instance == null ? null : instance.current;
         if (d == null) return;
-        if (prev != -1) deliver(d, prev, false);
-        if (cur != -1) deliver(d, cur, true);
+        if (prev != NONE) deliver(d, prev, false);
+        if (cur != NONE) deliver(d, cur, true);
     }
 
     private static void deliver(Displayable d, int key, boolean down) {
@@ -74,7 +104,7 @@ public class Display {
                 while (true) {
                     try { Thread.sleep(40); } catch (InterruptedException e) {}
                     if (System.currentTimeMillis() - lastPump > 150) {
-                        try { pumpInput(); } catch (Throwable e) { e.printStackTrace(); }
+                        try { pump(); } catch (Throwable e) { e.printStackTrace(); }
                     }
                     checkStall();
                 }

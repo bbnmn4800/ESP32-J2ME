@@ -8,7 +8,8 @@
 #include "flint_utf8.h"
 #include "flint_system_api.h"
 #include "flint_fields_data.h"
-#include "flint_zip_file_reader.h"
+#include "flint_jar.h"
+#include "flint_file_reader.h"
 #include "flint_vmstats.h"
 
 alignas(4) static const char outOfMemoryErrorTypeName[] = "java/lang/OutOfMemoryError";
@@ -53,90 +54,60 @@ static int32_t compareArrayClassName(const char *clsName, uint32_t dimensions, c
     return 0;
 }
 
-Flint::Flint(void) : flintLock(), loaders(), classes(), utf8s(), constStr(), execs(), objs(), globalObjs(), shutdownHook() {
+Flint::Flint(void) : flintLock(), loaders(), classes(), utf8s(), constStr(), execs(), heap(), sharedCache(), globalRefs(), nativeRefs(), shutdownHook() {
     this->dbg = NULL;
     this->cwd = NULL;
     this->program = NULL;
     this->mainClass = NULL;
 
     this->classOfClass = NULL;
+    this->stringClass = NULL;
+    this->byteArrayClass = NULL;
 
-    this->heapCount = 0;
-    this->objectCountToGc = 0;
-    this->heapStart = (void *)0xFFFFFFFF;
-    this->headEnd = (void *)0x00;
+    this->gcStress = 0;
+    this->gcStressCount = 0;
+    this->gcLimit = GC_SMALL_BYTES;
+    this->gcRequested = 0;
+    this->markStack = NULL;
+    this->markTop = 0;
+    this->markOverflow = false;
+    this->weakCount = 0;
 
     this->exitCode = 0;
     this->termCb = NULL;
 }
 
-void Flint::updateHeapRegion(void *p) {
-    if(p < heapStart)
-        heapStart = p;
-    if(p > headEnd)
-        headEnd = p;
-}
-
-void Flint::resetHeapRegion(void) {
-    heapStart = (void *)0xFFFFFFFF;
-    headEnd = (void *)0x00;
-}
-
-bool Flint::isHeapPointer(void *p) {
-    return (((uint32_t)p & 0x03) == 0) && (heapStart <= p) && (p <= headEnd);
-}
-
 void *Flint::malloc(FExec *ctx, uint32_t size) {
-    if(++objectCountToGc >= OBJECT_COUNT_TO_GC)
-        gc();
-    VS_BEGIN(m);
+    VSH_BEGIN(m);
     void *p = FlintAPI::System::malloc(size);
-    VS_END(VS_MALLOC, m);
+    VSH_END(VS_MALLOC, m);
     if(p == NULL) {
         gc();
         p = FlintAPI::System::malloc(size);
     }
-    if(p == NULL) {
-        if(ctx != NULL) {
-            JClass *excpCls = Flint::findClass(NULL, outOfMemoryErrorTypeName);
-            if(excpCls != NULL)
-                ctx->throwNew(excpCls);
-            else
-                ctx->excp = (JThrowable *)((uint32_t)outOfMemoryErrorTypeName | 0x01);
-        }
-    }
-    else {
-        updateHeapRegion(p);
-        heapCount++;
-    }
+    if(p == NULL) throwOutOfMemory(ctx);
     return p;
 }
 
 void *Flint::realloc(FExec *ctx, void *p, uint32_t size) {
     p = FlintAPI::System::realloc(p, size);
-    if(p == NULL) {
-        gc();
-        p = FlintAPI::System::malloc(size);
-    }
-    if(p == NULL) {
-        if(ctx != NULL) {
-            JClass *excpCls = Flint::findClass(NULL, outOfMemoryErrorTypeName);
-            if(excpCls != NULL)
-                ctx->throwNew(excpCls);
-            else
-                ctx->excp = (JThrowable *)((uint32_t)outOfMemoryErrorTypeName | 0x01);
-        }
-    }
-    else
-        updateHeapRegion(p);
+    if(p == NULL) throwOutOfMemory(ctx);
     return p;
 }
 
 void Flint::free(void *p) {
-    VS_BEGIN(f);
+    VSH_BEGIN(f);
     FlintAPI::System::free(p);      /* must pair with FlintAPI::System::malloc (pooled allocator) */
-    VS_END(VS_FREE, f);
-    heapCount--;
+    VSH_END(VS_FREE, f);
+}
+
+void Flint::throwOutOfMemory(FExec *ctx) {
+    if(ctx == NULL) return;
+    JClass *excpCls = Flint::findClass(NULL, outOfMemoryErrorTypeName);
+    if(excpCls != NULL)
+        ctx->throwNew(excpCls);
+    else
+        ctx->excp = (JThrowable *)((uint32_t)outOfMemoryErrorTypeName | 0x01);
 }
 
 void Flint::lock(void) {
@@ -249,6 +220,18 @@ static void DumpNum(uint32_t v) {          /* no snprintf: may run on a Java (PS
     while(n) o[k++] = t[--n];
     o[k] = 0;
     DumpPut(o);
+}
+
+void Flint::sampleThreads(void (*cb)(MethodInfo *method, bool waiting, void *arg), void *arg) {
+    lock();
+    for(ListNode *node = execs.root; node != NULL; node = node->next) {
+        FExec *ex = (FExec *)node;
+        /* count only threads that are actually running or ready (not sleeping / blocked) */
+        void *h = (ex->getOwnerThread() != NULL) ? ex->getOwnerThread()->getHandle() : NULL;
+        bool blocked = (h != NULL) && !FlintAPI::Thread::isRunnable(h);
+        cb(ex->method, blocked || ex->getCurrentWaiting() != NULL, arg);
+    }
+    unlock();
 }
 
 void Flint::dumpThreads(void) {
@@ -398,7 +381,19 @@ bool Flint::isAssignableFrom(FExec *ctx, JClass *fromType, JClass *toType) {
     if(compTypeName1[0] == 'L') compTypeName1++;
     if(compTypeName2[0] == 'L') compTypeName2++;
 
-    if(dim1 >= dim2 && strncmp(compTypeName2, "java/lang/Object", 16) == 0) return true;
+    /* Every class and array is an Object; an array is also Cloneable (and Serializable). An array of
+     * primitives is not an Object[]. */
+    const char *target2 = compTypeName2;
+    uint32_t tlen = 0;
+    while(target2[tlen] != 0 && target2[tlen] != ';') tlen++;
+    bool isObject2 = (tlen == 16 && strncmp(target2, "java/lang/Object", 16) == 0);
+    if(isObject2 && dim2 == 0) return dim1 > 0 || !fromType->isPrimitive();
+    if(dim1 > dim2) {
+        if(isObject2) return true;
+        return (tlen == 19 && strncmp(target2, "java/lang/Cloneable", 19) == 0) ||
+               (tlen == 20 && strncmp(target2, "java/io/Serializable", 20) == 0);
+    }
+    if(dim1 == dim2 && isObject2) return !isPrimitiveTypes(compTypeName1);
     if(dim1 != dim2) return false;
     if(isPrimitiveTypes(compTypeName1) || isPrimitiveTypes(compTypeName2))
         return (compTypeName1[0] == compTypeName2[0]) && (compTypeName1[1] == compTypeName2[1]);
@@ -407,14 +402,23 @@ bool Flint::isAssignableFrom(FExec *ctx, JClass *fromType, JClass *toType) {
     while(compTypeName1[len1] != 0 && compTypeName1[len1] != ';') len1++;
     while(compTypeName2[len2] != 0 && compTypeName2[len2] != ';') len2++;
 
+    /* Compare classes by identity (their loaders), walking the superclasses AND the whole
+     * interface hierarchy. The old name test was a prefix match (strncmp with the target's
+     * length): with obfuscated names, "ab" counted as an instance of "a". */
+    ClassLoader *target = Flint::findLoader(ctx, compTypeName2, len2);
+    if(target == NULL) return false;
     ClassLoader *loader = Flint::findLoader(ctx, compTypeName1, len1);
+    return extendsOrImplements(ctx, loader, target, 0);
+}
+
+bool Flint::extendsOrImplements(FExec *ctx, ClassLoader *loader, ClassLoader *target, uint32_t depth) {
+    if(depth > 32) return false;                         /* malformed / cyclic hierarchy */
     while(loader != NULL) {
-        if(strncmp(loader->getName(), compTypeName2, len2) == 0) return true;
-        if(loader == NULL) return false;
+        if(loader == target) return true;
         uint16_t ifCount = loader->getInterfacesCount();
         for(uint32_t i = 0; i < ifCount; i++) {
-            if(strncmp(loader->getInterface(i), compTypeName2, len2) == 0)
-                return true;
+            ClassLoader *il = Flint::findLoader(ctx, loader->getInterface(i));
+            if(il != NULL && extendsOrImplements(ctx, il, target, depth + 1)) return true;
         }
         JClass *super = loader->getSuperClass(ctx);
         if(super == NULL) break;
@@ -454,8 +458,18 @@ void Flint::freeExecution(FExec *exec) {
     bool isDaemon = exec->getOwnerThread()->isDaemon();
     lock();
 
-    exec->getOwnerThread()->setHandle(NULL);
+    JThread *owner = exec->getOwnerThread();
+    owner->setHandle(NULL);
     execs.remove(exec);
+    /* Thread.join() waits on the Thread object: wake every joiner (as if by notifyAll) */
+    for(ListNode *node = execs.root; node != NULL; node = node->next) {
+        if(((FExec *)node)->getCurrentWaiting() == (JObject *)owner && ((FExec *)node)->getOwnerThread()->getHandle() != NULL)
+            FlintAPI::Thread::notify(((FExec *)node)->getOwnerThread()->getHandle(), (uint32_t)owner);
+    }
+    if(exec == FExec::current()) FExec::setCurrent(NULL);       /* from here on this is a plain native thread */
+    heap.release(&exec->heapCache);
+    if(exec->refs != NULL) Flint::free(exec->refs);
+    if(exec->tcache != NULL) Flint::free(exec->tcache);
     Flint::free(exec);
 
     if(isDaemon == false) {
@@ -474,37 +488,104 @@ void Flint::freeExecution(FExec *exec) {
     if(termCb != NULL && !isRunning()) termCb(this);
 }
 
-JObject *Flint::newObject(FExec *ctx, JClass *type) {
-    if(type == NULL) return NULL;
-    VS_BEGIN(no);
-    ClassLoader *ld = type->getClassLoader();
-    VS_BEGIN(fi);
-    if(!ld->prepareInstanceLayout(ctx)) return NULL;
-    VS_END(VS_INITFIELDS, fi);
-    /* one block: JObject header + FieldsData + the fields themselves (copied from the
-     * per-class template), instead of two mallocs and a superclass walk per `new` */
-    uint32_t n = ld->instCount;
-    JObject *newObj = (JObject *)Flint::malloc(ctx, sizeof(JObject) + sizeof(FieldsData) + n * sizeof(FieldValue));
-    if(newObj == NULL) return NULL;
-    new (newObj)JObject(sizeof(FieldsData), type);
-    FieldsData *fd = (FieldsData *)newObj->data;
-    new (fd)FieldsData();
-    fd->count = n;
-    fd->objCount = ld->instObjCount;
-    if(n) {
-        fd->fields = (FieldValue *)(fd + 1);
-        memcpy((void *)fd->fields, ld->instTemplate, n * sizeof(FieldValue));
+bool Flint::addRef(RefList *list, JObject *obj) {          /* (VM lock held) */
+    if(list->count == list->cap) {
+        uint32_t cap = list->cap ? list->cap * 2 : 128;
+        JObject **n = (JObject **)FlintAPI::System::malloc(cap * sizeof(JObject *));
+        if(n == NULL) return false;
+        if(list->count) memcpy(n, list->items, list->count * sizeof(JObject *));
+        if(list->items != NULL) FlintAPI::System::free(list->items);
+        list->items = n;
+        list->cap = cap;
     }
+    list->items[list->count++] = obj;
+    return true;
+}
 
-    lock();
-    objs.add(newObj);
-    unlock();
+/* The thread's current run of free cells is used up. */
+uint8_t *Flint::allocSlow(ObjHeap::Cache *cache, uint32_t kind) {
+    bool single = (gcStress != 0);          /* test mode: every allocation comes here */
+    if(single && ++gcStressCount >= gcStress) {
+        gcStressCount = 0;
+        gc();
+    }
+    if(!ObjHeap::nextRun(cache, kind, single)) {
+        lock();
+        if(heap.smallSince >= gcLimit) gc();
+        do {
+            if(!heap.newPage(cache, kind)) {
+                gc();
+                if(!heap.newPage(cache, kind)) { unlock(); return NULL; }
+            }
+        } while(!ObjHeap::nextRun(cache, kind, single));
+        unlock();
+    }
+    ObjHeap::Run *run = &cache->run[kind];
+    uint8_t *cell = run->cur;
+    run->cur += ObjHeap::cellOf(kind);
+    return cell;
+}
 
-    VS_END(VS_NEWOBJ, no);
+JObject *Flint::allocObject(FExec *ctx, uint32_t size, bool scan, uint8_t mode) {
+    FExec *self = FExec::current();
+    uint8_t *cell = NULL;
+    if(size <= ObjHeap::MAX_SMALL && self != NULL && mode <= ALLOC_NATIVE) {
+        uint32_t kind = ObjHeap::kindOf(size, scan);
+        ObjHeap::Run *run = &self->heapCache.run[kind];
+        uint8_t *next = run->cur + ObjHeap::cellOf(kind);
+        if(run->cur != NULL && next <= run->end) {
+            cell = run->cur;
+            run->cur = next;
+        }
+        else cell = allocSlow(&self->heapCache, kind);
+    }
+    else {
+        lock();
+        if(mode == ALLOC_PERMANENT) cell = (uint8_t *)heap.newPermanent(size);
+        else if(size <= ObjHeap::MAX_SMALL) {
+            uint32_t kind = ObjHeap::kindOf(size, scan);
+            ObjHeap::Cache *cache = (self != NULL) ? &self->heapCache : &sharedCache;
+            ObjHeap::Run *run = &cache->run[kind];
+            if(run->cur != NULL && run->cur + ObjHeap::cellOf(kind) <= run->end) {
+                cell = run->cur;
+                run->cur += ObjHeap::cellOf(kind);
+            }
+            else cell = allocSlow(cache, kind);
+        }
+        else {
+            if(heap.largeSince + size >= GC_BYTES) gc();
+            cell = (uint8_t *)heap.newLarge(size, scan, mode == ALLOC_FAST);
+            if(cell == NULL) {
+                gc();
+                cell = (uint8_t *)heap.newLarge(size, scan, false);
+            }
+        }
+        if(cell != NULL && self == NULL && mode != ALLOC_PERMANENT && !addRef(&nativeRefs, (JObject *)cell)) cell = NULL;
+        unlock();
+    }
+    if(cell == NULL) {
+        throwOutOfMemory(ctx);
+        return NULL;
+    }
+    if(self != NULL && (mode == ALLOC_NATIVE || mode == ALLOC_FAST)) self->addRef((JObject *)cell);
+    return (JObject *)cell;
+}
+
+JObject *Flint::newObject(FExec *ctx, JClass *type, AllocMode mode) {
+    if(type == NULL) return NULL;
+    VSH_BEGIN(no);
+    ClassLoader *ld = type->getClassLoader();
+    if(!ld->instReady && !ld->prepareInstanceLayout(ctx)) return NULL;
+    uint32_t n = ld->instCount * sizeof(FieldValue);
+    JObject *newObj = allocObject(ctx, sizeof(JObject) + n, ld->instScan, mode);
+    if(newObj == NULL) return NULL;
+    new (newObj)JObject(0, type);
+    memset(newObj->data, 0, n);
+    VSH_END(VS_NEWOBJ, no);
     return newObj;
 }
 
-JObject *Flint::newArray(FExec *ctx, JClass *type, uint32_t count) {
+JObject *Flint::newArray(FExec *ctx, JClass *type, uint32_t count, AllocMode mode) {
     if(type == NULL) return NULL;
     uint8_t compSz = type->componentSize();
     if(compSz == 0) {
@@ -512,16 +593,16 @@ JObject *Flint::newArray(FExec *ctx, JClass *type, uint32_t count) {
             ctx->throwNew(Flint::findClass(ctx, "java/lang/IllegalArgumentException"));
         return NULL;
     }
-    VS_BEGIN(na);
-    JObject *newObj = (JObject *)Flint::malloc(ctx, sizeof(JObject) + compSz * count);
+    VSH_BEGIN(na);
+    /* anything bigger cannot exist (and the size must not wrap around) */
+    if((uint64_t)compSz * count > 0x0FFFFFFFull) {
+        throwOutOfMemory(ctx);
+        return NULL;
+    }
+    JObject *newObj = allocObject(ctx, sizeof(JObject) + compSz * count, type->gcKind() == JClass::GC_REF_ARRAY, mode);
     if(newObj == NULL) return NULL;
-    new (newObj)JObject(compSz * count, type);
-
-    lock();
-    objs.add(newObj);
-    unlock();
-
-    VS_END(VS_NEWARR, na);
+    new (newObj)JObject(count, type);
+    VSH_END(VS_NEWARR, na);
     return newObj;
 }
 
@@ -551,7 +632,7 @@ JObject *Flint::newMultiArray(FExec *ctx, JClass *type, int32_t *counts, uint8_t
 }
 
 JString *Flint::newString(FExec *ctx, const char *utf8) {
-    JString *str = (JString *)newObject(ctx, Flint::findClass(ctx, "java/lang/String"));
+    JString *str = (JString *)newObject(ctx, getStringClass(ctx));
     if(str == NULL) return NULL;
     str->setUtf8(this, ctx, utf8);
     return str;
@@ -564,7 +645,7 @@ JString *Flint::newAscii(FExec *ctx, const char *format, ...) {
 }
 
 JString *Flint::newAscii(FExec *ctx, const char *format, va_list args) {
-    JString *str = (JString *)newObject(ctx, Flint::findClass(ctx, "java/lang/String"));
+    JString *str = (JString *)newObject(ctx, getStringClass(ctx));
     if(str == NULL) return NULL;
     str->setAscii(this, ctx, format, args);
     return str;
@@ -630,16 +711,14 @@ JClass *Flint::newClass(FExec *ctx, const char *clsName, uint16_t length, uint8_
     ClassLoader *jClsLoader = clsOfCls->getClassLoader();
     if(jClsLoader == NULL) return NULL;
 
-    JClass *cls = (JClass *)Flint::malloc(ctx, JClass::size());
+    JClass *cls = (JClass *)allocObject(ctx, JClass::size(), false, ALLOC_PERMANENT);
     if(cls == NULL) return NULL;
     /* Make sure clsName string is managed */
     clsName = ((flag & 0x01) || clsName[0] == '[') ? getUtf8(ctx, clsName, length) : loader->getName();
     if(clsName == NULL) return NULL;
     new (cls)JClass(clsName, loader);
 
-    if(cls->initFields(this, ctx, jClsLoader) == false) { Flint::free(cls); return NULL; }
-
-    globalObjs.add(cls);
+    addRef(&globalRefs, cls);
     return cls;
 }
 
@@ -653,13 +732,14 @@ JClass *Flint::newClassOfClass(FExec *ctx) {
     ClassLoader *jClsLoader = findLoader(ctx, "java/lang/Class");
     if(jClsLoader == NULL) return NULL;
 
-    JClass *cls = (JClass *)Flint::malloc(ctx, JClass::size());
+    JClass *cls = (JClass *)allocObject(ctx, JClass::size(), false, ALLOC_PERMANENT);
     if(cls == NULL) return NULL;
     new (cls)JClass(jClsLoader->getName(), jClsLoader);
 
-    if(cls->initFields(this, ctx, jClsLoader) == false) { Flint::free(cls); return NULL; }
+    if(!jClsLoader->prepareInstanceLayout(ctx) || jClsLoader->instCount > JClass::MAX_FIELDS) return NULL;
+    JObject::layoutOfClass = jClsLoader;
 
-    globalObjs.add(cls);
+    addRef(&globalRefs, cls);
     return cls;
 }
 
@@ -684,6 +764,13 @@ ClassLoader *Flint::findLoader(FExec *ctx, const char *clsName, uint16_t length)
         }
         loaders.add(loader);
     }
+    unlock();
+    return loader;
+}
+
+ClassLoader *Flint::loadedClass(const char *clsName) {
+    lock();
+    ClassLoader *loader = loaders.find(clsName);
     unlock();
     return loader;
 }
@@ -793,16 +880,45 @@ MethodInfo *Flint::findMethod(FExec *ctx, JClass *cls, ConstNameAndType *nameAnd
     if(cls == NULL) return NULL;
     VS_INC(VS_FINDMETHOD, 1);
     ClassLoader *loader = cls->getClassLoader();
+    MethodInfo *abstractMethod = NULL;
     while(loader != NULL) {
         MethodInfo *mtInfo = loader->getMethodInfo(ctx, nameAndType);
-        if(mtInfo != NULL) return mtInfo;
-        if(ctx->excp != NULL) return NULL;
+        if(mtInfo != NULL) {
+            if(!(mtInfo->accessFlag & METHOD_ABSTRACT)) return mtInfo;
+            abstractMethod = mtInfo;
+            break;
+        }
+        if(ctx != NULL && ctx->excp != NULL) return NULL;
         JClass *super = loader->getSuperClass(ctx);
         if(super == NULL) break;
         loader = super->getClassLoader();
     }
+    /* not in the superclasses: a default method of one of the interfaces (class files >= 52) */
+    for(loader = cls->getClassLoader(); loader != NULL; ) {
+        MethodInfo *mtInfo = findDefaultMethod(ctx, loader, nameAndType, 0);
+        if(mtInfo != NULL) return mtInfo;
+        if(ctx != NULL && ctx->excp != NULL) return NULL;
+        JClass *super = loader->getSuperClass(ctx);
+        if(super == NULL) break;
+        loader = super->getClassLoader();
+    }
+    if(abstractMethod != NULL) return abstractMethod;
     if(ctx != NULL && !ctx->hasException())
         ctx->throwNew(Flint::findClass(ctx, "java/lang/NoSuchMethodError"), "%s.%s", cls->getTypeName(), nameAndType->name);
+    return NULL;
+}
+
+MethodInfo *Flint::findDefaultMethod(FExec *ctx, ClassLoader *loader, ConstNameAndType *nameAndType, uint32_t depth) {
+    if(depth > 32) return NULL;
+    uint16_t n = loader->getInterfacesCount();
+    for(uint16_t i = 0; i < n; i++) {
+        ClassLoader *il = findLoader(ctx, loader->getInterface(i));
+        if(il == NULL) return NULL;
+        MethodInfo *mtInfo = il->getMethodInfo(ctx, nameAndType);
+        if(mtInfo != NULL && !(mtInfo->accessFlag & (METHOD_ABSTRACT | METHOD_STATIC))) return mtInfo;
+        mtInfo = findDefaultMethod(ctx, il, nameAndType, depth + 1);
+        if(mtInfo != NULL) return mtInfo;
+    }
     return NULL;
 }
 
@@ -812,14 +928,12 @@ JString *Flint::getConstString(FExec *ctx, const char *utf8) {
     JStringDictNode *strNode = constStr.find(utf8);
     if(strNode != NULL) { unlock(); return strNode->getString(); }
 
-    JString *newStr = newString(ctx, utf8);
-    if(newStr == NULL) { unlock(); return NULL; }
+    JString *newStr = (JString *)newObject(ctx, getStringClass(ctx), ALLOC_PERMANENT);
+    if(newStr == NULL || !newStr->setUtf8(this, ctx, utf8, true)) { unlock(); return NULL; }
 
     strNode = (JStringDictNode *)Flint::malloc(ctx, sizeof(JStringDictNode));
-    if(strNode == NULL) { unlock(); freeObject(newStr); return NULL; }
+    if(strNode == NULL) { unlock(); return NULL; }
     new (strNode)JStringDictNode(newStr);
-
-    globalObjs.add(newStr);
     constStr.add(strNode);
 
     unlock();
@@ -837,151 +951,141 @@ JString *Flint::getConstString(FExec *ctx, JString *str) {
     if(strNode == NULL) { unlock(); return NULL; }
     new (strNode)JStringDictNode(str);
 
-    globalObjs.add(str);
+    addRef(&globalRefs, str);
     constStr.add(strNode);
 
     unlock();
     return str;
 }
 
-void Flint::clearProtLv2Recursion(JObject *obj) {
-    obj->setProtected();
-    const char *typeName = obj->getTypeName();
-    if(typeName[0] == '[') {
-        if(typeName[1] == '[' || typeName[1] == 'L') {
-            JObjectArray *array = (JObjectArray *)obj;
-            JObject **data = array->getData();
-            uint32_t count = array->getLength();
-            for(uint32_t i = 0; i < count; i++) {
-                if(data[i] && (data[i]->getProtected() & 0x01) == 0)
-                    clearProtLv2Recursion(data[i]);
-            }
-        }
-    }
-    else {
-        FieldsData *fieldData = (FieldsData *)obj->data;
-        if(fieldData->hasObjField()) {
-            for(uint16_t i = 0; i < fieldData->count; i++) {
-                FieldValue *fieldValue = &fieldData->fields[i];
-                const FieldInfo *fieldInfo = fieldValue->getFieldInfo();
-                if(fieldInfo != NULL && (fieldInfo->desc[0] == '[' || fieldInfo->desc[0] == 'L')) {
-                    JObject *tmp = fieldValue->getObj();
-                    if(tmp && (tmp->getProtected() & 0x01) == 0)
-                        clearProtLv2Recursion(tmp);
-                }
-            }
-        }
-    }
-    obj->clearProtected();
+/* ---- Garbage collector: stop-the-world mark & sweep -------------------------------------------
+ * Marking uses an explicit stack: recursion overflowed the native stack on long linked lists. When that
+ * stack is full, the marked objects are simply scanned again until nothing new turns up. */
+void Flint::markPush(JObject *obj) {
+    if(!heap.mark(obj)) return;
+    if(markTop < MARK_STACK && markStack != NULL) markStack[markTop++] = obj;
+    else markOverflow = true;
 }
 
-void Flint::makeToGlobal(JObject *obj) {
-    lock();
-    globalObjs.add(obj);
-    unlock();
-}
-
-void Flint::clearProtLv2(JObject *obj) {
-    lock();
-    clearProtLv2Recursion(obj);
-    unlock();
-}
-
-void Flint::clearMarkRecursion(JObject *obj) {
-    obj->clearProtected();
-    const char *typeName = obj->getTypeName();
-    if(typeName[0] == '[') {
-        if(typeName[1] == '[' || typeName[1] == 'L') {
-            JObjectArray *array = (JObjectArray *)obj;
-            JObject **data = array->getData();
-            uint32_t count = array->getLength();
-            for(uint32_t i = 0; i < count; i++) {
-                if(data[i] && (data[i]->getProtected() & 0x01))
-                    clearMarkRecursion(data[i]);
-            }
-        }
+void Flint::markScan(JObject *obj) {
+    JClass *type = obj->type;
+    JClass::GcKind kind = (type != NULL) ? type->gcKind() : JClass::GC_OBJECT;
+    if(kind == JClass::GC_PRIM_ARRAY) return;
+    if(kind == JClass::GC_REF_ARRAY) {
+        JObject **data = ((JObjectArray *)obj)->getData();
+        uint32_t count = ((JObjectArray *)obj)->getLength();
+        for(uint32_t i = 0; i < count; i++)
+            if(data[i] != NULL) markPush(data[i]);
+        return;
     }
-    else {
-        FieldsData *fieldData = (FieldsData *)obj->data;
-        if(!fieldData->hasObjField()) return;
-        for(uint16_t i = 0; i < fieldData->count; i++) {
-            FieldValue *fieldValue = &fieldData->fields[i];
-            const FieldInfo *fieldInfo = fieldValue->getFieldInfo();
-            if(fieldInfo != NULL && fieldInfo->desc[0] == 'L') {
-                JObject *tmp = fieldValue->getObj();
-                if(tmp && (tmp->getProtected() & 0x01))
-                    clearMarkRecursion(tmp);
-            }
+    ClassLoader *ld = obj->layout();
+    FieldValue *fields = (FieldValue *)obj->data;
+    uint16_t n = ld->instObjCount;
+    for(uint16_t i = 0; i < n; i++) {
+        JObject *tmp = fields[ld->instRefs[i]].getObj();
+        if(tmp != NULL) markPush(tmp);
+    }
+    if(ld->weakRef) {
+        JObject *referent = fields[0].getObj();
+        if(referent != NULL) {
+            if(weakCount < MAX_WEAK) weakRefs[weakCount++] = obj;
+            else markPush(referent);                    /* too many: treat it as a strong reference */
         }
     }
 }
 
-void Flint::markObjectRecursion(JObject *obj) {
-    obj->setProtected();
-    const char *typeName = obj->getTypeName();
-    if(typeName[0] == '[') {
-        if(typeName[1] == '[' || typeName[1] == 'L') {
-            JObjectArray *array = (JObjectArray *)obj;
-            JObject **data = array->getData();
-            uint32_t count = array->getLength();
-            for(uint32_t i = 0; i < count; i++) {
-                if(data[i] && (data[i]->getProtected() & 0x01) == 0)
-                    markObjectRecursion(data[i]);
-            }
-        }
-    }
-    else {
-        FieldsData *fieldData = (FieldsData *)obj->data;
-        uint16_t objCount = fieldData->hasObjField();
-        for(uint16_t i = 0; objCount > 0; i++) {
-            FieldValue *fieldValue = &fieldData->fields[i];
-            const FieldInfo *fieldInfo = fieldValue->getFieldInfo();
-            if(fieldInfo != NULL && (fieldInfo->desc[0] == 'L' || fieldInfo->desc[0] == '[')) {
-                JObject *tmp = fieldValue->getObj();
-                objCount--;
-                if(tmp && (tmp->getProtected() & 0x01) == 0)
-                    markObjectRecursion(tmp);
-            }
-        }
+void Flint::markDrain(void) {
+    while(1) {
+        while(markTop > 0) markScan(markStack[--markTop]);
+        if(!markOverflow) return;
+        markOverflow = false;
+        weakCount = 0;                  /* (found again) */
+        heap.forEachMarked([this](JObject *obj) {
+            markScan(obj);
+            while(markTop > 0) markScan(markStack[--markTop]);
+        });
+        markRoots();
     }
 }
 
 bool Flint::isObject(void *p) {
-    if(!isHeapPointer(p)) return false;
-    JObject *obj = (JObject *)p;
-    return objs.isContain(obj) || globalObjs.isContain(obj);
+    return heap.lookup((uint32_t)p) != NULL;
+}
+
+/* Permanent objects are not traced like the others: java.lang.Class objects and interned strings. */
+void Flint::markRoots(void) {
+    for(uint32_t i = 0; i < globalRefs.count; i++) {
+        JObject *obj = globalRefs.items[i];
+        if(obj->type == NULL) markScan(obj);
+        else markPush(obj);
+    }
+}
+
+void Flint::gcHint(void) {
+    if(heap.smallSince + heap.largeSince >= GC_HINT_BYTES) gc();
+}
+
+/* Wait until every other Java thread is blocked or at a safepoint (VM lock held). The request is repeated
+ * because a thread may only just be entering the interpreter. */
+void Flint::stopWorld(void) {
+    FExec *self = FExec::current();
+    __atomic_store_n(&gcRequested, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for(uint32_t spin = 0; ; spin++) {
+        bool allSafe = true;
+        for(ListNode *node = execs.root; node != NULL; node = node->next) {
+            FExec *exec = (FExec *)node;
+            if(exec == self || __atomic_load_n(&exec->gcState, __ATOMIC_SEQ_CST) == FExec::GC_SAFE) continue;
+            exec->gcStopRequest();
+            allSafe = false;
+        }
+        if(allSafe) break;
+        if(spin >= 50) FlintAPI::Thread::pause();
+    }
+}
+
+void Flint::resumeWorld(void) {
+    execs.forEach([](FExec *exec) { exec->gcResume(); });
+    __atomic_store_n(&gcRequested, 0, __ATOMIC_SEQ_CST);
 }
 
 void Flint::gc(void) {
     VS_BEGIN(gc);
     lock();
-    objectCountToGc = 0;
-    globalObjs.forEach([this](JObject *obj) {
-        markObjectRecursion(obj);
-    });
+    if(markStack == NULL) markStack = (JObject **)FlintAPI::System::malloc(MARK_STACK * sizeof(JObject *));
+    stopWorld();
+
+    markTop = 0;
+    markOverflow = false;
+    weakCount = 0;
+    heap.stop(&sharedCache);
+    execs.forEach([this](FExec *exec) { heap.stop(&exec->heapCache); });
+
+    /* Roots: classes and interned strings, static fields, threads (stack, pending exception). */
+    markRoots();
+    markDrain();
     loaders.forEach([this](ClassLoader *ld) {
-        uint16_t objCount = ld->hasStaticObjField();
-        for(uint16_t i = 0; objCount > 0; i++) {
-            FieldValue *fieldValue = ld->getStaticFieldByIndex(i);
-            const FieldInfo *fieldInfo = fieldValue->getFieldInfo();
-            if(fieldInfo != NULL && (fieldInfo->desc[0] == 'L' || fieldInfo->desc[0] == '[')) {
-                JObject *obj = fieldValue->getObj();
-                objCount--;
-                if(obj && (obj->getProtected() & 0x01) == 0)
-                    markObjectRecursion(obj);
+        uint16_t left = ld->hasStaticObjField();
+        for(uint16_t i = 0; left > 0; i++) {
+            const FieldInfo *fieldInfo = ld->getStaticFieldInfo(i);
+            if(fieldInfo != NULL && FieldsData::isRef(fieldInfo)) {
+                JObject *obj = ld->getStaticFieldByIndex(i)->getObj();
+                left--;
+                if(obj != NULL) markPush(obj);
             }
         }
     });
+    markDrain();
     execs.forEach([this](FExec *exec) {
-        if(exec->ownerThread && (exec->ownerThread->getProtected() & 0x01) == 0)
-            markObjectRecursion(exec->ownerThread);
-        if(exec->excp != NULL && ((uint32_t)exec->excp & 0x01) != 0 && (exec->excp->getProtected() & 0x01) == 0)
-            markObjectRecursion(exec->excp);
+        if(exec->ownerThread != NULL) markPush(exec->ownerThread);
+        if(exec->excp != NULL && ((uint32_t)exec->excp & 0x01) == 0) markPush(exec->excp);
+        if(exec->currentWaiting != NULL) markPush(exec->currentWaiting);
+        for(uint32_t i = 0; i < exec->refTop; i++) markPush(exec->refs[i]);
         int32_t startSp = exec->startSp;
         int32_t endSp = (exec->sp > exec->peakSp) ? exec->sp : exec->peakSp;
-        /* The interpreter keeps the top-of-stack in a register and only stores exec->sp at
-         * call boundaries, so scan the top frame's whole extent (locals + max operand stack).
-         * Stale slots above the real top can only keep garbage alive a little longer. */
+        /* The interpreter keeps the top-of-stack in a register, so scan the top frame's whole extent
+         * (locals + max operand stack). Stale slots above the real top can only keep garbage alive
+         * a little longer. The scan is conservative: any word that is the address of an object. */
         if(exec->method != NULL && !(exec->method->accessFlag & (METHOD_NATIVE | METHOD_UNLOADED)) && startSp >= 3) {
             int32_t frameEnd = startSp + (int32_t)exec->method->getMaxLocals() + (int32_t)exec->method->getMaxStack();
             if(frameEnd > endSp) endSp = frameEnd;
@@ -989,22 +1093,32 @@ void Flint::gc(void) {
         if(endSp >= (int32_t)exec->stackLength) endSp = (int32_t)exec->stackLength - 1;
         while(startSp >= 3) {
             for(int32_t i = startSp; i <= endSp; i++) {
-                JObject *obj = (JObject *)exec->stack[i];
-                if(isHeapPointer(obj) && objs.isContain(obj)) {
-                    if(obj && (obj->getProtected() & 0x01) == 0)
-                        markObjectRecursion(obj);
-                }
+                JObject *obj = heap.lookup((uint32_t)exec->stack[i]);
+                if(obj != NULL) markPush(obj);
             }
             endSp = startSp - 4;
             startSp = exec->stack[startSp];
         }
+        markDrain();
     });
-    objs.forEach([this](JObject *obj) {
-        uint8_t prot = obj->getProtected();
-        /* Free object if it is not marked */
-        if(prot == 0) { freeObject(obj); VS_INC(VS_GC_FREED, 1); }
-        else if(!(prot & 0x02)) obj->clearProtected();
-    });
+    /* What other threads created: once Java code can reach it, it needs no special treatment. */
+    uint32_t kept = 0;
+    for(uint32_t i = 0; i < nativeRefs.count; i++)
+        if(!heap.isMarked(nativeRefs.items[i])) nativeRefs.items[kept++] = nativeRefs.items[i];
+    nativeRefs.count = kept;
+    for(uint32_t i = 0; i < kept; i++) markPush(nativeRefs.items[i]);
+    markDrain();
+
+    for(uint32_t i = 0; i < weakCount; i++) {
+        FieldValue *referent = weakRefs[i]->getFieldByIndex(0);
+        JObject *obj = referent->getObj();
+        if(obj != NULL && !heap.isMarked(obj)) referent->setInt32(0);
+    }
+
+    heap.sweep(gcStress != 0);
+    gcLimit = (heap.liveSmall / 2 > GC_SMALL_BYTES) ? heap.liveSmall / 2 : GC_SMALL_BYTES;
+
+    resumeWorld();
     unlock();
     VS_END(VS_GC, gc);
 }
@@ -1014,14 +1128,17 @@ typedef struct {
 } Manifest;
 
 static bool ReadManifest(Flint *flint, const char *jarPath, Manifest *manifest) {
-    bool ret = false;
     char buff[FILE_NAME_BUFF_SIZE];
-    ZipFileReader zip(NULL, jarPath);
-    if(!zip.open()) return false;
-    if(!zip.gotoFile("META-INF/MANIFEST.MF")) goto exit;
+    JarFile *jar = JarFile::get(jarPath);
+    if(jar == NULL) return false;
+    JarFile::Entry *e = jar->find("META-INF/MANIFEST.MF", 20);
+    if(e == NULL || e->method != 0) return true;            /* (a main class may have been set) */
+    bool owned;
+    const uint8_t *text = jar->data(e, &owned);
+    if(text == NULL) return false;
+    FileReader zip(NULL, text, e->size);
     while(true) {
         int32_t br = zip.readLine(buff, sizeof(buff));
-        if(br == -1) goto exit;
         if(br < 2) break;
         if(strncmp(buff, "Main-Class:", 11) == 0) {
             uint32_t idx = 11;
@@ -1034,10 +1151,8 @@ static bool ReadManifest(Flint *flint, const char *jarPath, Manifest *manifest) 
             manifest->mainCls = flint->getUtf8(NULL, &buff[idx], len);
         }
     }
-    ret = true;
-exit:
-    zip.close();
-    return ret;
+    if(owned) FlintAPI::System::free((void *)text);
+    return true;
 }
 
 bool Flint::start(void) {
@@ -1054,6 +1169,14 @@ bool Flint::start(void) {
     MethodInfo *mt = mainCls->getClassLoader()->getMainMethodInfo(NULL);
     if(mt == NULL) return false;
     return exec->run(mt, 1, NULL);
+}
+
+uint32_t Flint::threadCount(void) {
+    uint32_t n = 0;
+    lock();
+    for(ListNode *node = execs.root; node != NULL; node = node->next) n++;
+    unlock();
+    return n;
 }
 
 bool Flint::isRunning(void) {
@@ -1084,12 +1207,7 @@ void Flint::terminate(void) {
 }
 
 void Flint::freeObject(JObject *obj) {
-    lock();
-    if(objs.isContain(obj)) objs.remove(obj);
-    else globalObjs.remove(obj);
-    unlock();
-    obj->destroy(this);
-    Flint::free(obj);
+    (void)obj;                      /* the collector finds out */
 }
 
 void Flint::freeAllObject(void) {
@@ -1100,11 +1218,12 @@ void Flint::freeAllObject(void) {
     classes.clear();
     constStr.forEach([this](JStringDictNode *item) { Flint::free(item); });
     constStr.clear();
-    objs.forEach([this](JObject *obj) { obj->ownerList = NULL; obj->destroy(this); Flint::free(obj); });
-    objs.clear();
-    globalObjs.forEach([this](JObject *obj) { obj->ownerList = NULL; obj->destroy(this); Flint::free(obj); });
-    globalObjs.clear();
-    objectCountToGc = 0;
+    heap.freeAll();
+    if(globalRefs.items != NULL) FlintAPI::System::free(globalRefs.items);
+    if(nativeRefs.items != NULL) FlintAPI::System::free(nativeRefs.items);
+    memset(&globalRefs, 0, sizeof(globalRefs));
+    memset(&nativeRefs, 0, sizeof(nativeRefs));
+    memset(&sharedCache, 0, sizeof(sharedCache));
     unlock();
 }
 
@@ -1130,6 +1249,8 @@ void Flint::freeAllClassLoader(void) {
     });
     loaders.clear();
     classOfClass = NULL;
+    stringClass = NULL;
+    byteArrayClass = NULL;
     unlock();
 }
 
@@ -1194,7 +1315,7 @@ void Flint::wait(FExec *ctx, JObject *obj, int64_t millis) {
     ctx->setCurrentWaiting(obj);
     uint32_t monitorCountOld = obj->monitorCount;
     obj->monitorCount = 0;
-    obj->ownId = 0;
+    __atomic_store_n(&obj->ownId, 0, __ATOMIC_RELEASE);       /* release (lock-free monitors) */
 
     if(millis > 0) {
         while((int64_t)(FlintAPI::System::getTimeMillis() - startTime) < millis) {
@@ -1212,18 +1333,12 @@ void Flint::wait(FExec *ctx, JObject *obj, int64_t millis) {
         }
     }
 
-    volatile uint32_t *monitorCount = &obj->monitorCount;
     if(!ctx->hasTerminateRequest()) {
         while(!ctx->hasTerminateRequest()) {
-            if(*monitorCount == 0) {
-                lock();
-                if(*monitorCount == 0) {
-                    obj->monitorCount = monitorCountOld;
-                    obj->ownId = (uint32_t)ctx;
-                    unlock();
-                    break;
-                }
-                unlock();
+            uint32_t expected = 0;                              /* re-acquire with the same CAS */
+            if(__atomic_compare_exchange_n(&obj->ownId, &expected, (uint32_t)ctx, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                obj->monitorCount = monitorCountOld;
+                break;
             }
             FlintAPI::Thread::yield();
         }
