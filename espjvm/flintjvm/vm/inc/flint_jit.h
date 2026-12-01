@@ -25,6 +25,9 @@ public:
     static bool reclaim(class Flint *flint);
     static bool hasEntry(const class MethodInfo *method, uint32_t pc);
     static uint32_t enter(class FExec *exec, uint32_t pc);
+    /* Diagnostics: compile only methods whose name hash (0..255) is in range and that match no skip text. */
+    static void filter(uint32_t lo, uint32_t hi);
+    static void skip(const char *what);
     static void printStats(void);
     static void printCode(const char *what, void (*line)(const char *));    /* machine code of the first match */
     static void printMap(void (*line)(const char *));   /* "[jitmap] start end class.method" for every compiled method */

@@ -588,7 +588,8 @@ private:
         uint32_t q = use(idx);
         sw(q, RLV, (int32_t)n * 4);
         dropLocal(n);
-        if(q != ZERO && rg[q].local < 0) { localReg[n] = (uint8_t)q; rg[q].local = (int16_t)n; }
+        /* (not a pinned register: it changes with the local it belongs to, and this one does not) */
+        if(q != ZERO && rg[q].local < 0 && !rg[q].fixed) { localReg[n] = (uint8_t)q; rg[q].local = (int16_t)n; }
     }
 
     /* --- exits --- */
@@ -3024,8 +3025,44 @@ bool FJit::reclaim(Flint *flint) {
     return freed >= 8192;
 }
 
+/* ---- diagnostics: which methods may be compiled (to find a miscompiled one by bisection) ---- */
+
+static uint32_t jitLo = 0, jitHi = 255, jitSkips;
+static char jitSkip[16][48];
+
+static void jitName(MethodInfo *m, char *name, uint32_t size) {
+    uint32_t n = 0;
+    auto str = [&](const char *s) { while(*s && n < size - 1) name[n++] = *s++; };
+    str(m->loader->getName()); str("."); str(m->name); str(m->desc);
+    name[n] = 0;
+}
+
+static uint32_t jitHash(const char *s) {
+    uint32_t h = 2166136261u;
+    while(*s) h = (h ^ (uint8_t)*s++) * 16777619u;
+    return (h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 255;
+}
+
+static bool jitAllowed(MethodInfo *m) {
+    if(jitLo == 0 && jitHi == 255 && jitSkips == 0) return true;
+    char name[200];
+    jitName(m, name, sizeof(name));
+    uint32_t h = jitHash(name);
+    if(h < jitLo || h > jitHi) return false;
+    for(uint32_t k = 0; k < jitSkips; k++) if(strstr(name, jitSkip[k]) != NULL) return false;
+    return true;
+}
+
+void FJit::filter(uint32_t lo, uint32_t hi) { jitLo = lo; jitHi = hi; }
+
+void FJit::skip(const char *what) {
+    if(what == NULL) { jitSkips = 0; return; }
+    if(jitSkips < 16) { strncpy(jitSkip[jitSkips], what, 47); jitSkips++; }
+}
+
 bool FJit::compile(Flint *flint, FExec *ctx, MethodInfo *method) {
     if(!enabled) return false;
+    if(!jitAllowed(method)) { method->jitState = (method->jitTable != NULL) ? 1 : 2; return method->jitTable != NULL; }
     flint->lock();
     bool again = (method->jitTable != NULL);
     if(method->jitState == 2 || (method->accessFlag & (METHOD_NATIVE | METHOD_ABSTRACT | METHOD_UNLOADED | METHOD_CLINIT)) ||
@@ -3192,6 +3229,8 @@ bool FJit::compile(Flint *, FExec *, MethodInfo *) { return false; }
 bool FJit::hasEntry(const MethodInfo *, uint32_t) { return false; }
 uint32_t FJit::enter(FExec *, uint32_t) { return EXIT_INTERPRET; }
 void FJit::printStats(void) { }
+void FJit::filter(uint32_t, uint32_t) { }
+void FJit::skip(const char *) { }
 void FJit::printMap(void (*)(const char *)) { }
 void FJit::printCode(const char *, void (*)(const char *)) { }
 

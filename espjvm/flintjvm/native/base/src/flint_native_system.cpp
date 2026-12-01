@@ -14,13 +14,18 @@ jvoid NativeSystem_setOut0(FNIEnv *env, jobject out) {
     outField->setObj(out);
 }
 
+/* Set by a test that wants a clock of its own (microseconds), see espjvm/j2me/j2me_replay.h. */
+int64_t (*flintTimeHook)(void) = NULL;
+
 jlong NativeSystem_CurrentTimeMillis(FNIEnv *env) {
     (void)env;
+    if(flintTimeHook != NULL) return flintTimeHook() / 1000;
     return FlintAPI::System::getTimeMillis();
 }
 
 jlong NativeSystem_NanoTime(FNIEnv *env) {
     (void)env;
+    if(flintTimeHook != NULL) return flintTimeHook() * 1000;
     return FlintAPI::System::getTimeNanos();
 }
 

@@ -46,7 +46,14 @@ public class Display {
      * into the joystick, and back. */
     private static boolean joystick;
     private static long starSince;
+    private static long poundSince;
     private static int map(int key) {
+        if (key == '#') {                               // hold '#': next frame-rate limit (board.Pace)
+            long now = System.currentTimeMillis();
+            if (poundSince == 0) poundSince = now;
+            else if (now - poundSince > 1500) { board.Pace.next(); poundSince = now; }
+        }
+        else poundSince = 0;
         if (key == '*') {
             long now = System.currentTimeMillis();
             if (starSince == 0) starSince = now;
@@ -139,6 +146,29 @@ public class Display {
     public boolean flashBacklight(int ms) { return false; }
     public boolean vibrate(int ms) { return false; }
 
+    /* Show the frame, with the player's own message on top if there is one: what it covers is put back,
+     * games that do not redraw everything must not find it in their picture. */
+    private static Graphics noteGfx;
+    private static byte[] noteSave;
+    private static void present() {
+        String s = board.Pace.notice();
+        if (s == null) { Lcd.present(screenBuf); return; }
+        if (noteGfx == null) noteGfx = new Graphics(sw, sh, screenBuf);
+        Graphics g = noteGfx;
+        g.reset();
+        Font f = Font.getFont(Font.FACE_SYSTEM, Font.STYLE_BOLD, Font.SIZE_SMALL);
+        int w = Math.min(sw, f.stringWidth(s) + 10), h = f.getHeight() + 4, row = w * 2;
+        if (noteSave == null || noteSave.length < row * h) noteSave = new byte[row * h];
+        for (int y = 0; y < h; y++) System.arraycopy(screenBuf, y * sw * 2, noteSave, y * row, row);
+        g.setColor(0x000000);
+        g.fillRect(0, 0, w, h);
+        g.setColor(0xFFFF00);
+        g.setFont(f);
+        g.drawString(s, 5, 2, Graphics.TOP | Graphics.LEFT);
+        Lcd.present(screenBuf);
+        for (int y = 0; y < h; y++) System.arraycopy(noteSave, y * row, screenBuf, y * sw * 2, row);
+    }
+
     /* ---- GameCanvas hooks: shared screen framebuffer + present ---- */
     private static long flushCount = 0;
     private static volatile long lastFlush;
@@ -146,7 +176,7 @@ public class Display {
     public static void flush() {
         if (screenBuf == null) return;
         long q0 = board.Prof.ON ? board.Prof.t() : 0;
-        Lcd.present(screenBuf);
+        present();
         if (board.Prof.ON) board.Prof.add(board.Prof.PRESENT, q0);
         board.Prof.frame();
         lastFlush = System.currentTimeMillis();
@@ -169,7 +199,7 @@ public class Display {
         c.paint(screenGfx);
         if (board.Prof.ON) board.Prof.add(board.Prof.PAINT, p0);
         long q0 = board.Prof.ON ? board.Prof.t() : 0;
-        Lcd.present(screenBuf);
+        present();
         if (board.Prof.ON) board.Prof.add(board.Prof.PRESENT, q0);
         board.Prof.frame();
         long t1 = System.currentTimeMillis();

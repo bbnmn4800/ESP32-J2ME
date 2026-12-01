@@ -21,7 +21,7 @@ public abstract class GameCanvas extends Canvas {
     /* Input is delivered HERE, on the game's own thread, every frame the game flushes
      * (Display.pumpInput): a separate input thread would have to out-prioritise the game's
      * flat-out render loop, which instead starved/stalled the game. */
-    public void flushGraphics() { Display.pumpInput(); Display.flush(); }
+    public void flushGraphics() { Display.pumpInput(); Display.flush(); board.Pace.frame(); }
     public void flushGraphics(int x, int y, int width, int height) { flushGraphics(); }
     public int getKeyStates() { return keyStates; }
 

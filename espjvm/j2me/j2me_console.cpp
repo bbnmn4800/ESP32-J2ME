@@ -2,6 +2,8 @@
  * Serial console control — see j2me_console.h for the command list.
  * Runs in the USB-Serial-JTAG receive task (commands) plus a small key-script task.
  */
+#include "m3g_core.h"
+#include "j2me_replay.h"
 #include "j2me_console.h"
 #include "flint_jit.h"
 #include "j2me_cprof.h"
@@ -55,7 +57,7 @@ typedef struct { int key; int holdMs; int gapMs; } Step;     /* key == 0x7FFF: w
 static volatile int s_key = -1;
 static QueueHandle_t s_steps;
 
-int j2me_console_key(void) { return s_key; }
+int j2me_console_key(void) { return j2me_replay_on() ? j2me_replay_key() : s_key; }
 
 static void key_task(void *arg)
 {
@@ -113,9 +115,12 @@ static volatile int s_shotDone;
 void j2me_console_set_fb(const uint8_t *fb, int w, int h)
 {
     s_fb = fb; s_fbW = w; s_fbH = h;
+    j2me_replay_frame(fb, w, h);
     uint8_t *buf = s_shotBuf;
     if (buf) { memcpy(buf, fb, (size_t)w * h * 2); s_shotBuf = NULL; s_shotDone = 1; }
 }
+
+static void command(char *line);
 
 static void shot(void)
 {
@@ -125,8 +130,10 @@ static void shot(void)
     uint32_t n = (uint32_t)(w * h * 2);
     uint8_t *copy = (uint8_t *)malloc(n);          /* consistent snapshot, the game keeps drawing */
     if (!copy) { out("[shot] out of memory\n"); return; }
-    s_shotDone = 0;
-    s_shotBuf = copy;
+    const uint8_t *kept = j2me_replay_shot();
+    if (kept) memcpy(copy, kept, n);
+    s_shotDone = kept != NULL;
+    if (!kept) s_shotBuf = copy;
     for (int i = 0; i < 1500 && !s_shotDone; i++) vTaskDelay(pdMS_TO_TICKS(1));
     if (!s_shotDone) {                             /* ... unless the screen is not being redrawn */
         s_shotBuf = NULL;
@@ -542,6 +549,25 @@ static void command(char *line)
     }
 #endif
     else if (!strcmp(c, "obj") && argc > 1) inspect(argv[1], argc > 2 ? argv[2] : NULL);
+    else if (!strcmp(c, "m3g")) {                  /* !m3g: what the 3D renderer did since the last time */
+        m3g::Stats s = m3g::stats;
+        memset(&m3g::stats, 0, sizeof m3g::stats);
+        if (s.frames == 0) { out("[m3g] no frames\n"); return; }
+        char b[240], *p = put_str(b, b + 200, "[m3g] frames ");
+        auto n = [&](const char *name, uint32_t v) { p = put_str(p, b + 220, name); p = put_int(p, (int)v); };
+        n("", s.frames); n(", us/frame ", (uint32_t)((uint64_t)s.cycles * 256 / s.frames / 360)); n(" worst ", s.worst / 360); n(" geometry ", (uint32_t)((uint64_t)s.draw * 256 / s.frames / 360));
+        n(", draws ", s.draws / s.frames); n(", verts ", s.verts / s.frames); n(", tris ", s.tris / s.frames);
+        n(", spans ", s.spans / s.frames); n(", pixels ", s.pixels / s.frames); n(" slow ", s.slow / s.frames);
+        *p++ = '\n'; *p = 0;
+        out(b);
+    }
+    else if (!strcmp(c, "fps") && argc > 1) {      /* !fps N: frame-rate limit of the running game (0 = none) */
+        Flint *f = j2me_boot_flint();
+        ClassLoader *ld = f ? f->loadedClass("board/Pace") : NULL;
+        FieldValue *v = (ld && ld->getStaticInitStatus() != UNINITIALIZED) ? ld->getStaticField(NULL, "request") : NULL;
+        if (v) v->setInt32(atoi(argv[1]));
+        else out("[console] no game is running\n");
+    }
     else if (!strcmp(c, "jprof")) jprof(argc > 1 ? argv[1] : "stop");
     else if (!strcmp(c, "opstat")) opstat();
     else if (!strcmp(c, "dump")) { Flint *f = j2me_boot_flint(); if (f) f->dumpThreads(); }
@@ -567,6 +593,8 @@ static void command(char *line)
         if (argc > 1 && !strcmp(argv[1], "on")) FJit::enabled = true;
         if (argc > 1 && !strcmp(argv[1], "off")) FJit::enabled = false;
         if (argc > 1 && !strcmp(argv[1], "map")) FJit::printMap(out_line);
+        if (argc > 3 && !strcmp(argv[1], "hash")) FJit::filter((uint32_t)atoi(argv[2]), (uint32_t)atoi(argv[3]));   /* !jit hash lo hi */
+        if (argc > 1 && !strcmp(argv[1], "skip")) FJit::skip(argc > 2 ? argv[2] : NULL);     /* !jit skip [text] */
         if (argc > 2 && !strcmp(argv[1], "code")) { FJit::printCode(argv[2], out_line); return; }
         FJit::printStats();
     }
@@ -610,6 +638,17 @@ static void command(char *line)
         }
         req[n] = 0;
         j2me_boot_request(req);
+    }
+    else if (!strcmp(c, "replay")) {               /* !replay <game> <jit threshold> <frames> <shot frame> key@frame+len ... | dump */
+        if (argc > 1 && !strcmp(argv[1], "dump")) { j2me_replay_dump(out_line); return; }
+        if (argc < 5) { out("[console] usage: !replay <game> <jit> <frames> <shot frame> [key@frame+len ...]\n"); return; }
+        char s[256], *p = s;
+        for (int i = 2; i < argc && p + strlen(argv[i]) + 2 < s + sizeof s; i++) { memcpy(p, argv[i], strlen(argv[i])); p += strlen(argv[i]); *p++ = ' '; }
+        *p = 0;
+        nvs_handle_t h;
+        if (nvs_open("j2me", NVS_READWRITE, &h) == ESP_OK) { nvs_set_str(h, "replay", s); nvs_commit(h); nvs_close(h); }
+        char cmd[220];
+        if (strlen(argv[1]) + 10 < sizeof cmd) { memcpy(cmd, "!launch ", 8); strcpy(cmd + 8, argv[1]); command(cmd); }
     }
     else if (!strcmp(c, "launch")) {
         if (argc < 2) { out("[console] usage: !launch <name|path>\n"); return; }

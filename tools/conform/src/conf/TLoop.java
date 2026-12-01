@@ -32,6 +32,25 @@ public class TLoop implements Conform.Test {
     int fields(int n) { for (int i = 0; i < n; i++) { fld += i; if (fld > 5000) fld -= 4999; } return fld; }
     static int chars(String s) { int h = 0; for (int i = 0; i < s.length(); i++) h = h * 31 + s.charAt(i); return h; }
     static int minmax(int n) { int lo = 1 << 30, hi = -lo, s = 0; for (int i = 0; i < n; i++) { int v = (i * 7919) % 1001 - 500; lo = Math.min(lo, v); hi = Math.max(v, hi); s += Math.abs(v) + Math.min(v, 3) - Math.max(-9, v); } return lo * 1000 + hi + s; }
+    /* More locals than a loop has registers for: y = x where x has one and y does not, then x changes and y is read. */
+    static int aliases(int[] a, int n) {
+        int s = 0, x = 1, u = 2, v = 3, w = 4, p = 5, q = 6, r = 7, t = 8, y, z;
+        for (int i = 0; i < n; i++) {
+            x += a[i & 7] + x; u += x ^ u; v += u - v; w ^= v + w; p += w + p; q -= p ^ q; r += q + r; t ^= r - t;
+            y = x; x = x * 3 + i; s = s * 31 + (y - x);
+            z = u; u = y + v; s = s * 31 + (z ^ u);
+            y = w; w++; s = s * 31 + y; y = p; p -= 100; s += y * 7; z = s; s += x + u + v + w; s ^= z >>> 3;
+        }
+        return s + x + u + v + w + p + q + r + t;
+    }
+    static int refAliases(int[] a, int[] b, int n) {
+        int s = 0, x = 1, u = 2, v = 3, w = 4, p = 5, q = 6, r = 7, t = 8;
+        for (int i = 0; i < n; i++) {
+            x += a[0] + a[1] + a[2] + x; u += x ^ u; v += u - v; w ^= v + w; p += w + p; q -= p ^ q; r += q + r; t ^= r - t;
+            int[] old = a; a = b; b = old; s = s * 31 + old[i & 7] - a[i & 7] + b.length;
+        }
+        return s + x + t;
+    }
     static int[] ragged(int n) { int[][] g = new int[n][]; for (int i = 0; i < n; i++) { g[i] = new int[i % 5 + 1]; for (int j = 0; j < g[i].length; j++) g[i][j] = i * 10 + j; } int[] r = new int[n]; for (int i = 0; i < n; i++) { int[] row = g[i]; for (int j = 0; j < row.length; j++) r[i] += row[j]; } return r; }
 
     public void run() {
@@ -56,5 +75,7 @@ public class TLoop implements Conform.Test {
             Conform.put(minmax(150)); Conform.put(sum(ragged(30 + round)));
             if (round % 8 == 7) Conform.hash("loop.round" + round);
         }
+        for (int round = 0; round < 40; round++) { Conform.put(aliases(a, 100 + round)); Conform.put(refAliases(a, b, 100 + round)); }
+        Conform.hash("loop.aliases");
     }
 }

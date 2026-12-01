@@ -98,7 +98,11 @@ public final class Sys {
             String id = safeName(vendor == null ? suite : vendor + "_" + suite);
             String root = sdRoot();
             saveDir = (root != null ? root : "/") + "saves/" + id + "/";
+            boolean replay = "replay".equals(runArg());     // a test run: always the same (empty) save data
+            if (replay) saveDir = (root != null ? root : "/") + "j2me/replay/";
             mkdirs(saveDir);
+            String[] old = replay ? new java.io.File(saveDir).list() : null;
+            for (int i = 0; old != null && i < old.length; i++) new java.io.File(saveDir + old[i]).delete();
         }
         return saveDir;
     }

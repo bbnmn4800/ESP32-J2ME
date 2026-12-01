@@ -17,6 +17,8 @@ public class GameBoot {
         if (cls == null) { fail("No MIDlet-1 entry in the manifest"); return; }
         System.out.println("[GameBoot] MIDlet " + cls + ", saves in " + board.Sys.saveDir());
 
+        board.Pace.load();
+
         MIDlet m;
         try {
             m = (MIDlet) Class.forName(cls).newInstance();

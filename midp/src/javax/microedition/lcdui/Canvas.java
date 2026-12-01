@@ -76,7 +76,7 @@ public abstract class Canvas extends Displayable {
 
     /* Painting is synchronous; the game thread that repaints also gets its input and media
      * events here (see Display.pumpInput / board.Audio.pump). */
-    public final void repaint() { Display.requestPaint(this); Display.pumpInput(); board.Audio.pump(); }
+    public final void repaint() { Display.requestPaint(this); Display.pumpInput(); board.Audio.pump(); board.Pace.frame(); }
     public final void repaint(int x, int y, int w, int h) { repaint(); }
     /* repaint() already painted synchronously, so there is never a pending paint to service.
      * (Painting again here ran games that do repaint()+serviceRepaints() per frame — and keep

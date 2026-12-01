@@ -52,7 +52,7 @@ to the repo root.
 
 ```
 FlintJDK/src/java.base/     java.base (Object, String, Class.getResourceAsStream, util, io…) → files/lib/java.base.jar
-midp/src/                   MIDP/CLDC shim: javax.microedition.{lcdui,lcdui.game,midlet,media,rms,io}
+midp/src/                   MIDP/CLDC shim: javax.microedition.{lcdui,lcdui.game,m3g,midlet,media,rms,io}
                             + board.{Lcd,Touch,Png,Audio} native bridges                       → files/lib/midp.jar
 midp/src/j2me/              Launcher (game menu) + GameBoot (starts MIDlet-1 of a game jar)
 apps/GameRun/src/Main.java  legacy built-in Diamond Rush entry (menu item "Built-in app") → files/FlintApp.jar
@@ -63,7 +63,8 @@ espjvm/core/src/            app_main, board init per chip (esp_board_esp32_*.cpp
 espjvm/system_api/src/      console I/O, key-input ring buffer, classpath (getClassPath)
 espjvm/j2me/                J2ME player: boot selection (launcher vs game, NVS + restart), SD mount hook,
                             jar reader/repacker + program-jar resources, board.Sys natives
-                            drawing natives (flint_native_pix.cpp, pix_pie_p4.S), PNG decoder, serial console
+                            drawing natives (flint_native_pix.cpp, pix_pie_p4.S), PNG decoder, serial console, replay
+espjvm/m3g/                 3D renderer behind javax.microedition.m3g (m3g_core.cpp, no VM dependency) and its natives
 espjvm/audio/               sound engine (board-independent): MIDI synth + WAV + tones, mixer task
                             (j2me_audio.c) and the board.Audio bridge (flint_native_audio.cpp)
 espjvm/native/src/          flint.io natives (GPIO/ADC/I2C/SPI/UART/…; chip-guarded)
@@ -74,6 +75,7 @@ game/                       your game JARs (git-ignored)
 tools/play.py               serial terminal that forwards keystrokes (play from the PC keyboard)
 tools/console.py            scripted console: launch games, press keys, screenshots, profiling (`!help` on the board)
 tools/conform/              JVM conformance suite: the same tests on the PC's JDK and on the board, outputs compared
+tools/m3g/                  PC test of the 3D renderer against a reference rasterizer; m3gdump.py shows what is in .m3g files
 tools/dev/                  development helpers (see *Testing and measuring*)
 third_party/                guition-jc4880p4-bsp (MIT) — P4 board reference
 ```
@@ -106,6 +108,7 @@ python3 tools/play.py /dev/ttyACM0 # play/monitor; quit with Ctrl-]
 | `o` | left soft key (OK / Options) |
 | `b` | right soft key (Back) |
 | `0`–`9`, `*`, `#` | pass through |
+| hold `#` for 1.5 s | next frame-rate limit of this game: none, 30, 25, 20, 15, 12 fps (kept on the SD card) |
 | hold `*` for 1.5 s | 2 4 6 8 5 become the Nokia joystick (key codes −1…−5), again: digits (some builds ignore digits) |
 
 Sound works on the P4 board (Nov 2026) — see *Audio* below. On the S3 board the engine runs silently
@@ -200,17 +203,46 @@ opaque / transparent / translucent runs when they are first drawn. On the P4, lo
 (`pix_pie_p4.S`) with interrupts off for a few microseconds (using it the FreeRTOS way would pin the Java thread to one
 core). `lcd_present` copies the finished frame; a task on core 1 scales and shows it.
 
+**Frame-rate limit.** Many games move things by a fixed step per frame and counted on a slow phone. `board.Pace` (called
+after each presented frame) holds a game at the limit its player chose, saved as `player.cfg` in the game's save directory.
+Default: none. It cannot slow what follows the clock: in Asphalt 4 driving and steering do (measured on the board), and
+only the car's lean, camera swing, drift angle, wall scrapes and blinking are per frame.
+
+**3D (JSR-184 / M3G 1.1).** `javax.microedition.m3g` is the complete API in Java: scene graph, `.m3g` loader, animation,
+skinning, morphing, picking, sprites. `Graphics3D` walks the scene and passes one submesh at a time to
+`espjvm/m3g/m3g_core.cpp`, which transforms, lights, clips and *stores* the triangles. `releaseTarget()` draws them, one
+16-line band after the other, on both cores (core 0 and a task on core 1 take turns). The depth buffer is one band high,
+per core, in internal RAM: the external RAM is far too slow for it. Consequences:
+- Texels must not change until the frame is finished: `Image2D.set` calls `M3g.finish(false)`, which draws what is stored
+  and keeps the depth in external RAM. The same happens if a frame has too many triangles. `Graphics3D.live` keeps the
+  arrays from being collected meanwhile.
+- A background drawn first without depth (a sky) is drawn after the solid triangles that follow it, where nothing is yet.
+- A depth clear in the middle of a frame is a mark in the triangle list.
+- Immutable textures are rearranged when first used (`Image2D.texels`): blocks of one cache line (128 bytes); alpha that
+  is only on/off becomes RGB565 with a colour key; other alpha is stored next to a finished 565 colour.
+- `spanTex` (opaque), `spanBlend` (translucent) and `spanGen` (vertex colours, fog, clamping) cover what games use;
+  `spanAny` does everything else, about 6 times slower (`!m3g` shows how many pixels went there).
+- Texture filtering hints are ignored (always nearest, no mipmaps); perspective correction is always on.
+
 ## Testing and measuring
 
 Everything below talks to the board through `/dev/ttyACM0` (close other monitors).
 
 ```bash
-python3 tools/conform/run.py                        # PC (JDK 17+) = expected, board = actual, compare: 348 results
+python3 tools/conform/run.py                        # PC (JDK 17+) = expected, board = actual, compare: 349 results
 python3 tools/conform/run.py --board --parts --jit=1 --stress=23     # everything compiled, GC every 23 allocations, dead
                                                     # objects overwritten. Run this after any VM, JIT or library change.
 FLINT_JIT_SMALL=1 ./build.sh                        # test build whose JIT constantly runs out of code memory
 tools/console.py "run /lib/midp.jar j2me/GameTest" "wait 20"       # lcdui.game self test (positions and collisions vs. pixels)
 tools/console.py "run /test/conform.jar conf/FileIo" "wait 20"     # SD card file integrity
+python3 tools/conform/fuzz.py gen 7 200 ; tools/dev/fb.sh ; python3 tools/conform/fuzz.py run 1 30 1500     # random programs, JIT
+                                                    # against the PC's JDK (delete files/test/fuzz.jar afterwards: 1 MB)
+python3 tools/dev/replay.py asphalt 3000 "5@150 5@450 5@600 2@720+60 4@850+8" 0 1500     # a game on a virtual clock with
+                                                    # scripted keys: every frame must be the same interpreted and compiled
+tools/m3g/test.sh                                   # 3D renderer on the PC against a brute-force reference, with sanitizers
+tools/console.py "run /lib/midp.jar j2me/M3gTest" "wait 20"        # the 3D API on the board: 495 hand-calculated results
+tools/dev/rally.sh ; tools/dev/rally_soak.sh 5      # 3D reference scene (Sega Rally 3D), long run; console: !m3g
+tools/console.py "jit skip Cls.method"              # (also: jit hash LO HI) leave methods uncompiled, to find a miscompiled one
 tools/console.py "obj pkg/Class field.field"        # inspect a running game's objects
 tools/dev/fb.sh                                     # build + flash, errors only
 tools/dev/bench2.sh                                 # macro benchmark (checksums must match the JDK's)
@@ -226,6 +258,11 @@ again (`vPortExitCriticalMultiCore`, the end of `pie_end`).
 
 ## Gotchas / lessons learned
 
+- **A JIT bug shows up as a wrong picture, not a crash.** Asphalt's torn polygons (Dec 2026): `y = x` made the pinned
+  register of x the home of y, too, and y then followed every change of x. 348 hand-written tests did not have that
+  pattern (more locals than registers, copied, then changed); `fuzz.py` finds it in 43 of 96 random programs. After any
+  JIT change run the fuzzer *and* a replay of a real game.
+- **Before trusting a new test, break something on purpose** and see it fail: the first version of the fuzzer did not.
 - **`thread_local` on the P4**: with only zero-initialized thread-local variables ESP-IDF's linker script puts them where
   FreeRTOS copies unrelated bytes; every new task then starts with garbage in them. One initialized variable
   (`currentThread` in `flint_execution.cpp`) keeps the layout right. Don't remove its marker field.
@@ -256,10 +293,11 @@ the race, its own limit), Tower Bloxx, Diamond Rush (19.5 fps, its own limit). C
 **S3 board:** ran Diamond Rush in June 2026. Everything since (new heap, drawing layer, jar index) compiles for it but has
 **not been run on that hardware**.
 
-Also tried: Minigolf Mania 2 (playable, 25 fps), Jewel Fever (needs joystick mode, see *Controls*). Sega Rally 3D starts but
-stops at its first 3D screen.
+Also tried: Minigolf Mania 2 (playable, 25 fps), Jewel Fever (needs joystick mode, see *Controls*). **Sega Rally 3D** (JSR-184)
+runs at its own limit of 16 fps; its 3D takes about 12 of the 62 ms of a frame. Games for the native 3D of Symbian phones
+(`.sis`/`.sisx` files) are not Java and cannot run.
 
-**Known gaps:** JSR-184 (`javax.microedition.m3g`, mobile 3D) does not exist here; MIDP form items (`ChoiceGroup`, `TextField`, `StringItem`, `ImageItem`, `DateField`, `Gauge`-style items, item
+**Known gaps:** MIDP form items (`ChoiceGroup`, `TextField`, `StringItem`, `ImageItem`, `DateField`, `Gauge`-style items, item
 listeners), `javax.microedition.io` connections, `ToneControl`; byte formats of `DirectGraphics` pixels; AMR/MP3 sound; S3 sound driver; other screen sizes (scale-to-fit in `lcd_present()`).
 
 **Fixed VM/runtime bugs (history):** `getMethodInfo` index was `uint8_t` (classes with >256 methods); `invokespecial` NPE check;

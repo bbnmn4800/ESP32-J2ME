@@ -44,6 +44,7 @@ public final class System {
             case "microedition.encoding":      return "ISO-8859-1";
             case "microedition.configuration": return "CLDC-1.0";
             case "microedition.profiles":      return "MIDP-2.0";
+            case "microedition.m3g.version":   return "1.1";
             case "line.separator":             return "\n";
             default:                           return null;
         }

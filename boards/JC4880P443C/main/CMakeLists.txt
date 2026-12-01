@@ -30,6 +30,9 @@ idf_component_register(
     SRCS "../../../espjvm/j2me/pix_pie_p4.S"
     SRCS "../../../espjvm/j2me/j2me_console.cpp"
     SRCS "../../../espjvm/j2me/j2me_cprof.cpp"
+    SRCS "../../../espjvm/j2me/j2me_replay.cpp"
+    SRCS "../../../espjvm/m3g/m3g_core.cpp"
+    SRCS "../../../espjvm/m3g/flint_native_m3g.cpp"
 
     SRCS ${COMMON_SRCS}
     SRCS ${FLINTJVM_SRCS}
@@ -37,6 +40,7 @@ idf_component_register(
     INCLUDE_DIRS "."
     INCLUDE_DIRS "../../../espjvm/audio"
     INCLUDE_DIRS "../../../espjvm/j2me"
+    INCLUDE_DIRS "../../../espjvm/m3g"
     INCLUDE_DIRS ${COMMON_INCS}
     INCLUDE_DIRS ${FLINTJVM_INCS}
 

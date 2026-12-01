@@ -45,6 +45,8 @@
 /* J2ME player: SD card, game launching, jar entries (espjvm/j2me). */
 #include "flint_native_sys.h"
 #include "flint_native_pix.h"
+/* Mobile 3D Graphics (JSR-184), espjvm/m3g. */
+#include "flint_native_m3g.h"
 
 static constexpr NativeClass BASE_NATIVE_CLASS_LIST[] = {
     NATIVE_CLASS("java/lang/Math",                    mathMethods),
@@ -87,6 +89,7 @@ static constexpr NativeClass BASE_NATIVE_CLASS_LIST[] = {
     NATIVE_CLASS("board/Sys",                         sysMethods),
     NATIVE_CLASS("java/lang/Throwable",               throwableMethods),
     NATIVE_CLASS("board/Pix",                         pixMethods),
+    NATIVE_CLASS("board/M3g",                         m3gMethods),
 };
 
 JNMPtr NativeClass::findNativeMethod(MethodInfo *methodInfo) {

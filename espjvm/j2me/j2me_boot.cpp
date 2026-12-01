@@ -6,6 +6,7 @@
  * runs the game's uncompressed cache jar with j2me.GameBoot as main class. Leaving a game
  * (MIDlet.notifyDestroyed, or holding the red soft key) restarts into the launcher again.
  */
+#include "j2me_replay.h"
 #include "j2me_boot.h"
 #include "j2me_jar.h"
 #include "j2me_console.h"
@@ -169,6 +170,14 @@ void j2me_boot_select(Flint *flint, bool afterPanic)
 
     char req[FILE_NAME_BUFF_SIZE];
     bool haveReq = nvs_take(req, sizeof req);
+    static char replay[256];                                 /* (console !replay): good for this boot only */
+    nvs_handle_t h;
+    if (nvs_open("j2me", NVS_READWRITE, &h) == ESP_OK) {
+        size_t len = sizeof replay;
+        if (nvs_get_str(h, "replay", replay, &len) == ESP_OK) { nvs_erase_key(h, "replay"); nvs_commit(h); }
+        else replay[0] = 0;
+        nvs_close(h);
+    }
     if (afterPanic) {
         cat(s_msg, sizeof s_msg, "The last game crashed.");
         haveReq = false;
@@ -223,6 +232,7 @@ void j2me_boot_select(Flint *flint, bool afterPanic)
             flint->setMainClass("j2me/GameBoot");
             j2me_res_set_jar(s_program);
             log("[j2me] starting "); log(req); log("\n");
+            if (replay[0]) { log("[replay] "); log(replay); log("\n"); j2me_replay_start(replay); cat(s_runArg, sizeof s_runArg, "replay"); }
             return;
         }
         cat(s_msg, sizeof s_msg, "Cannot start: ", e);

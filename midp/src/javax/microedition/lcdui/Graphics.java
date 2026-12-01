@@ -24,6 +24,10 @@ public class Graphics {
         st[CW] = w; st[CH] = h;
     }
 
+    /** For javax.microedition.m3g: the target's pixels and state. */
+    public byte[] __pixels() { return buf; }
+    public int[] __state() { return st; }
+
     /* Reset to a fresh per-frame state (MIDP hands paint() an identity-transform,
      * full-clip Graphics each time). */
     void reset() {
