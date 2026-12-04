@@ -11,7 +11,7 @@ no emulator on a PC.
 > own legally-obtained copy of a game to build a flashable image.
 
 **Goal:** a universal J2ME player — put any Nokia-style `.jar` on an SD card, pick it from a menu,
-play it, and keep its saves on the card. See [`docs/PROJECT.md`](docs/PROJECT.md) for the roadmap.
+play it, and keep its saves on the card.
 
 ---
 
@@ -118,7 +118,7 @@ touch keypad in the bottom strip. Sound on works on the P4 board (built-in speak
 - ✅ **CLDC 1.1** library complete; a conformance suite (`tools/conform/`) compares the board with a desktop JDK.
 - ✅ **3D games**: the Mobile 3D Graphics API (JSR-184 / M3G 1.1) with a software renderer that uses both cores of the P4.
 - ⚠️ The **ESP32-S3** firmware compiles with all of this, but it has not been run on that board since June 2026.
-- 🚧 Next: other screen sizes, Nokia UI API, more MIDP UI (Form/List/TextBox). Details in [`docs/PROJECT.md`](docs/PROJECT.md).
+- 🚧 Next: other screen sizes, Nokia UI API, more MIDP UI (Form/List/TextBox).
 
 ## Repository layout
 
@@ -132,7 +132,6 @@ files/         staged into the FAT "storage" partition (lib jars, app, assets)
 game/          <-- put your game .jar here (git-ignored)
 tools/         play.py (serial keyboard/console)
 third_party/   guition-jc4880p4-bsp (MIT) — P4 board bring-up reference
-docs/          PROJECT.md — requirements, gotchas, roadmap
 build.sh       one-shot build
 ```
 

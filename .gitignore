@@ -38,3 +38,6 @@ __pycache__/
 tools/conform/bin/
 tools/dev/pixtest/span_code.inc
 tools/dev/pixtest/fast_mem_test.inc
+
+# ---- local project notes (not published) ----
+docs/PROJECT.md
