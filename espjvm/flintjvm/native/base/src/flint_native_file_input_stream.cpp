@@ -108,13 +108,15 @@ jint NativeFileInputStream_ReadBytes(FNIEnv *env, jobject obj, jbyteArray b, jin
         return 0;
     }
     else {
+        if(len == 0) return 0;
         int8_t *buff = &b->getData()[off];
         uint32_t br = 0;
         void *handle = ((Hook *)fd)->getHandle();
         auto result = FlintAPI::IO::fread((FlintAPI::IO::FileHandle)handle, buff, len, &br);
         if(result != FlintAPI::IO::FILE_RESULT_OK)
-            env->throwNew(env->findClass("java/io/IOException"), "Error while writing file");
-        return br;
+            env->throwNew(env->findClass("java/io/IOException"), "Error while reading file");
+        /* -1 at the end of the file, not 0: a readFully() of a cut-off file looped forever (upstream FlintJVM c0d4438) */
+        return (br > 0) ? (jint)br : -1;
     }
 }
 

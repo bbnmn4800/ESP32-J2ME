@@ -138,9 +138,8 @@ build.sh       one-shot build
 ## Credits & licensing
 
 - **Flint JVM** — [FlintVN/FlintESPJVM](https://github.com/FlintVN/FlintESPJVM) and
-  **FlintJDK** — [FlintVN/FlintJDK](https://github.com/FlintVN/FlintJDK). See
-  [`LICENSE.txt`](LICENSE.txt) and [`README.FlintESPJVM.md`](README.FlintESPJVM.md). This repo
-  contains modified copies of those projects' sources.
+  **FlintJDK** — [FlintVN/FlintJDK](https://github.com/FlintVN/FlintJDK), by ElectricThanhTung, MIT
+  ([`LICENSE.txt`](LICENSE.txt)). This repo contains modified copies of those projects' sources.
 - **guition-jc4880p4-bsp** © ultramcu, MIT — the ST7701S init table and P4 bring-up recipe used by
   `boards/JC4880P443C` ([`third_party/guition-jc4880p4-bsp`](third_party/guition-jc4880p4-bsp)).
 - **Diamond Rush** is © **Gameloft**. Game jars/assets are **not** distributed here; you must

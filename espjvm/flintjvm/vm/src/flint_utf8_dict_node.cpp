@@ -7,10 +7,15 @@ Utf8DictNode::Utf8DictNode(void) : hash(0) {
 
 }
 
+/* Only the first `length` characters: the text may be part of a longer string (upstream FlintJVM 99937ab).
+ * Copying up to the terminator wrote past the node, which is allocated for `length` characters. */
 Utf8DictNode::Utf8DictNode(const char *txt, uint16_t length) {
-    hash = Hash(txt);
+    hash = Hash(txt, length);
     char *val = value;
-    while(*txt) *val++ = *txt++;
+    while(*txt && length) {
+        *val++ = *txt++;
+        length--;
+    }
     *val = 0;
 }
 

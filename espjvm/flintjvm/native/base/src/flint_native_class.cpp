@@ -154,9 +154,11 @@ static jclass findClassOrPrimitive(FNIEnv *env, const char *desc, uint16_t lengt
 
 jclass NativeClass_GetComponentType(FNIEnv *env, jclass cls) {
     if(cls->isArray()) {
-        const char *typeName = cls->getTypeName();
-        uint16_t len = GetArgNameLength(typeName);
-        return findClassOrPrimitive(env, typeName, len);
+        /* the element type: what follows the first '[' ("[Ljava/lang/String;" -> String, "[[I" -> int[]). It was
+         * looked up from the '[' itself, so String[] was its own component type: typed array copies threw
+         * ArrayStoreException and getTypeName()/getPackageName() of an array looped forever. (Upstream too.) */
+        const char *comp = cls->getTypeName() + 1;
+        return findClassOrPrimitive(env, comp, GetArgNameLength(comp));
     }
     return NULL;
 }

@@ -232,6 +232,27 @@ static bool find_jar(const char *dir, const char *needle, char *out, size_t cap)
     return found;
 }
 
+/* A game by part of its name (SD card root or /games) or by its full path. false (and a message the PC tools wait
+ * for) if there is none. */
+static bool find_game(const char *what, char *path, size_t cap)
+{
+    if (strchr(what, ':') || what[0] == '/') {
+        if (strlen(what) + 1 > cap || finfo(what, NULL) != FILE_RESULT_OK) { out("[console] no .jar matching that path\n"); return false; }
+        strcpy(path, what);
+        return true;
+    }
+    const char *root = j2me_boot_sd_root();
+    if (!root || !*root) { out("[console] no SD card\n"); return false; }
+    char dir[16];
+    size_t rl = strlen(root);
+    memcpy(dir, root, rl - 1); dir[rl - 1] = 0;           /* "1:" */
+    char games[24];
+    memcpy(games, root, rl); memcpy(games + rl, "games", 6);
+    if (find_jar(dir, what, path, cap) || find_jar(games, what, path, cap)) return true;
+    out("[console] no .jar matching that name\n");
+    return false;
+}
+
 /* ------------------------------------------------------------------------------------------ */
 /* Raw copy throughput, to tell memory-bound from loop-bound blits. */
 static void blitbench(void)
@@ -642,30 +663,24 @@ static void command(char *line)
     else if (!strcmp(c, "replay")) {               /* !replay <game> <jit threshold> <frames> <shot frame> key@frame+len ... | dump */
         if (argc > 1 && !strcmp(argv[1], "dump")) { j2me_replay_dump(out_line); return; }
         if (argc < 5) { out("[console] usage: !replay <game> <jit> <frames> <shot frame> [key@frame+len ...]\n"); return; }
+        /* The game first: armed for a name that matched nothing, the replay used to hit the next game started from
+         * the menu (fake clock, scripted keys). */
+        char path[FILE_NAME_BUFF_SIZE];
+        if (!find_game(argv[1], path, sizeof path)) return;
         char s[256], *p = s;
         for (int i = 2; i < argc && p + strlen(argv[i]) + 2 < s + sizeof s; i++) { memcpy(p, argv[i], strlen(argv[i])); p += strlen(argv[i]); *p++ = ' '; }
         *p = 0;
         nvs_handle_t h;
         if (nvs_open("j2me", NVS_READWRITE, &h) == ESP_OK) { nvs_set_str(h, "replay", s); nvs_commit(h); nvs_close(h); }
-        char cmd[220];
-        if (strlen(argv[1]) + 10 < sizeof cmd) { memcpy(cmd, "!launch ", 8); strcpy(cmd + 8, argv[1]); command(cmd); }
+        out("[console] launching "); out(path); out("\n");
+        j2me_boot_request(path);
     }
     else if (!strcmp(c, "launch")) {
         if (argc < 2) { out("[console] usage: !launch <name|path>\n"); return; }
-        const char *what = argv[1];
         char path[FILE_NAME_BUFF_SIZE];
-        if (strchr(what, ':') || what[0] == '/') { j2me_boot_request(what); return; }
-        const char *root = j2me_boot_sd_root();
-        if (!root || !*root) { out("[console] no SD card\n"); return; }
-        char dir[16];
-        size_t rl = strlen(root);
-        memcpy(dir, root, rl - 1); dir[rl - 1] = 0;           /* "1:" */
-        char games[24];
-        memcpy(games, root, rl); memcpy(games + rl, "games", 6);
-        if (find_jar(dir, what, path, sizeof path) || find_jar(games, what, path, sizeof path)) {
-            out("[console] launching "); out(path); out("\n");
-            j2me_boot_request(path);
-        } else out("[console] no .jar matching that name\n");
+        if (!find_game(argv[1], path, sizeof path)) return;
+        out("[console] launching "); out(path); out("\n");
+        j2me_boot_request(path);
     }
     else { out("[console] unknown command (try !help)\n"); }
 }

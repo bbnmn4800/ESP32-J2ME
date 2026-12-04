@@ -87,8 +87,18 @@ jbool NativeFile_IsFile(FNIEnv *env, jobject file) {
     return fileInfo.directory ? false : true;
 }
 
+/* (Was !isFile(): true for paths that do not exist.) FatFs cannot stat a drive's root such as "1:/", so a path
+ * that cannot be looked up is a directory only if it opens as one. */
 jbool NativeFile_IsDirectory(FNIEnv *env, jobject file) {
-    return !NativeFile_IsFile(env, file);
+    FlintAPI::IO::FileInfo fileInfo;
+    char buff[FILE_NAME_BUFF_SIZE];
+    if(ResolvePath(env, file, buff, sizeof(buff)) == NULL) return false;
+    if(FlintAPI::IO::finfo(buff, &fileInfo) == FlintAPI::IO::FILE_RESULT_OK)
+        return fileInfo.directory ? true : false;
+    FlintAPI::IO::DirHandle dir = FlintAPI::IO::opendir(buff);
+    if(dir == NULL) return false;
+    FlintAPI::IO::closedir(dir);
+    return true;
 }
 
 jbool NativeFile_IsHidden(FNIEnv *env, jobject file) {

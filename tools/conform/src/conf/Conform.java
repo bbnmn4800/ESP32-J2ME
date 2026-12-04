@@ -34,7 +34,7 @@ public class Conform {
 
     static final String[] GROUPS = {
         "TInt", "TDiv", "TLoop", "TLong", "TFloat", "TConv", "TArray", "TField", "TInit", "TCall", "TExcept", "TSwitch",
-        "TStack", "TString", "TClass", "TOld", "TSync", "TThread", "TLib", "TGc"
+        "TStack", "TString", "TClass", "TOld", "TSync", "TThread", "TLib", "TGc", "TFix"
     };
 
     public static void main(String[] args) { run(0, GROUPS.length); }
@@ -64,4 +64,4 @@ class Part3 { public static void main(String[] a) { Conform.run(10, 13); } }
 class Part4 { public static void main(String[] a) { Conform.run(13, 15); } }
 class Part5 { public static void main(String[] a) { Conform.run(15, 17); } }
 class Part6 { public static void main(String[] a) { Conform.run(17, 19); } }
-class Part7 { public static void main(String[] a) { Conform.run(19, 20); } }
+class Part7 { public static void main(String[] a) { Conform.run(19, 21); } }

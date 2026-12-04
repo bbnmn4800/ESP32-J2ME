@@ -43,8 +43,7 @@ public class Display {
     }
 
     /* Some Nokia builds ignore the digits and want the joystick (-1 ... -5). Holding '*' for 1.5 s turns 2 4 6 8 5
-     * into the joystick, and back. */
-    private static boolean joystick;
+     * into the joystick, and back; kept per game (board.Pace). */
     private static long starSince;
     private static long poundSince;
     private static int map(int key) {
@@ -58,13 +57,12 @@ public class Display {
             long now = System.currentTimeMillis();
             if (starSince == 0) starSince = now;
             else if (starSince > 0 && now - starSince > 1500) {
-                joystick = !joystick;
+                board.Pace.toggleJoystick();
                 starSince = -1;                         // once per press
-                System.out.println("[keys] 2 4 6 8 5 = " + (joystick ? "joystick" : "digits"));
             }
         }
         else starSince = 0;
-        if (!joystick) return key;
+        if (!board.Pace.joystick()) return key;
         switch (key) {
             case '2': return -1;
             case '8': return -2;
@@ -113,6 +111,7 @@ public class Display {
                     if (System.currentTimeMillis() - lastPump > 150) {
                         try { pump(); } catch (Throwable e) { e.printStackTrace(); }
                     }
+                    presentIdleNote();
                     checkStall();
                 }
             }
@@ -154,19 +153,43 @@ public class Display {
         String s = board.Pace.notice();
         if (s == null) { Lcd.present(screenBuf); return; }
         if (noteGfx == null) noteGfx = new Graphics(sw, sh, screenBuf);
-        Graphics g = noteGfx;
-        g.reset();
-        Font f = Font.getFont(Font.FACE_SYSTEM, Font.STYLE_BOLD, Font.SIZE_SMALL);
+        Font f = noteFont();
         int w = Math.min(sw, f.stringWidth(s) + 10), h = f.getHeight() + 4, row = w * 2;
         if (noteSave == null || noteSave.length < row * h) noteSave = new byte[row * h];
         for (int y = 0; y < h; y++) System.arraycopy(screenBuf, y * sw * 2, noteSave, y * row, row);
+        drawNote(noteGfx, s, w, h);
+        Lcd.present(screenBuf);
+        for (int y = 0; y < h; y++) System.arraycopy(noteSave, y * row, screenBuf, y * sw * 2, row);
+    }
+    private static Font noteFont() { return Font.getFont(Font.FACE_SYSTEM, Font.STYLE_BOLD, Font.SIZE_SMALL); }
+    private static void drawNote(Graphics g, String s, int w, int h) {
+        g.reset();
         g.setColor(0x000000);
         g.fillRect(0, 0, w, h);
         g.setColor(0xFFFF00);
-        g.setFont(f);
+        g.setFont(noteFont());
         g.drawString(s, 5, 2, Graphics.TOP | Graphics.LEFT);
-        Lcd.present(screenBuf);
-        for (int y = 0; y < h; y++) System.arraycopy(noteSave, y * row, screenBuf, y * sw * 2, row);
+    }
+
+    /* A game that waits for a key draws nothing, so it would neither show the player's message nor take it away
+     * again: show its last frame with the message (drawn on a copy, the game's buffer is not touched), and once more
+     * without it. Not for games that flush frames themselves (GameCanvas.flushGraphics, on their own thread, without
+     * this lock): they hardly ever wait, and two presents at once must not happen. */
+    private static String idleNote;
+    private static byte[] idleBuf;
+    private static Graphics idleGfx;
+    private static synchronized void presentIdleNote() {
+        if (screenBuf == null || flushCount > 0 || paintCount == 0) return;
+        if (System.currentTimeMillis() - lastFrame < 300) { idleNote = null; return; }    // it shows the message itself
+        String s = board.Pace.notice();
+        if (s == idleNote) return;
+        idleNote = s;
+        if (s == null) { Lcd.present(screenBuf); return; }
+        if (idleBuf == null) { idleBuf = new byte[screenBuf.length]; idleGfx = new Graphics(sw, sh, idleBuf); }
+        System.arraycopy(screenBuf, 0, idleBuf, 0, screenBuf.length);
+        Font f = noteFont();
+        drawNote(idleGfx, s, Math.min(sw, f.stringWidth(s) + 10), f.getHeight() + 4);
+        Lcd.present(idleBuf);
     }
 
     /* ---- GameCanvas hooks: shared screen framebuffer + present ---- */
